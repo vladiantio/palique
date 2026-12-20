@@ -24,5 +24,5 @@ Palique: local voice dictation (Wayland) with Whisper on GPU/CPU, a tray icon, a
 - Recommended build and installation: `./install.sh --no-niri` (detects CUDA, sets `CMAKE_CUDA_ARCHITECTURES` based on the GPU, and `WHISPER_DONT_GENERATE_BINDINGS=1`). CPU only: `PALIQUE_CUDA=0 ./install.sh --no-niri`.
 - Manual CUDA build: export `CMAKE_CUDA_ARCHITECTURES` (e.g., `75`) and `WHISPER_DONT_GENERATE_BINDINGS=1`, and use `--release --features cuda`; the first build takes several minutes.
 - Unit tests: `cargo test` (a separate `CARGO_TARGET_DIR` works to avoid recompiling whisper.cpp in debug inside `target/`).
-- Manual tests without tray: `PALIQUE_NO_TRAY=1 palique service`; for simulated audio, prepend a fake `pw-record` to `PATH` that emits s16le 16 kHz mono PCM. Use `--clipboard` or your own test window: a dictation targeting the cursor types into the real focused window.
+- Manual tests without tray: `PALIQUE_NO_TRAY=1 palique service run`; for simulated audio, prepend a fake `pw-record` to `PATH` that emits s16le 16 kHz mono PCM. Use `--clipboard` or your own test window: a dictation targeting the cursor types into the real focused window.
 - Service log: `$XDG_RUNTIME_DIR/palique/service.log`.

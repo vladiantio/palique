@@ -66,7 +66,7 @@ Other options:
 - `CMAKE_CUDA_ARCHITECTURES=86 ./install.sh` — set the CUDA architectures.
 
 After applying the niri integration, restart the session (or run
-`palique service &`) to get the tray icon.
+`palique service start`) to get the tray icon.
 
 ### Shortcuts and autostart added to niri
 
@@ -79,7 +79,7 @@ Mod+Shift+D hotkey-overlay-title="Palique: dictate (clipboard)" { spawn-sh "pali
 
 ```kdl
 // >>> palique
-spawn-at-startup "palique" "service"
+spawn-at-startup "palique" "service" "start"
 // <<< palique
 ```
 
@@ -116,7 +116,11 @@ You can use another model by changing `model.name` in the config (for example
 
 | Command | Description |
 | --- | --- |
-| `palique service` | Run the service in the foreground (tray, shortcuts, and IPC). |
+| `palique service start` | Start the service in the background. |
+| `palique service stop` | Stop the service. |
+| `palique service status` | Show whether the service is running (`running (pid N)` or `stopped`). |
+| `palique service restart` | Restart the service (reloads the configuration). |
+| `palique service run` | Run the service in the foreground (tray, shortcuts, and IPC). |
 | `palique toggle [--cursor\|--clipboard]` | Start or stop a dictation. Without options, uses `delivery.default_target`. |
 | `palique copy-last` | Copy the last transcription to the clipboard. |
 | `palique type-last` | Type the last transcription at the cursor. |
@@ -140,8 +144,8 @@ and writes its log to `$XDG_RUNTIME_DIR/palique/service.log`.
 
 ## Configuration
 
-`~/.config/palique/config.toml` (reloaded when the service restarts: use
-"Quit" in the tray and the next `toggle` relaunches it):
+`~/.config/palique/config.toml` (reloaded when the service restarts: run
+`palique service restart`):
 
 ```toml
 # Palique configuration
@@ -229,12 +233,11 @@ cargo test                              # unit tests
 python3 tools/gen_icons.py              # regenerate icons and beeps in assets/
 ```
 
-- For tests without tray: `PALIQUE_NO_TRAY=1 palique service`.
-- For tests without HUD: `PALIQUE_NO_HUD=1 palique service`.
+- For tests without tray: `PALIQUE_NO_TRAY=1 palique service run`.
+- For tests without HUD: `PALIQUE_NO_HUD=1 palique service run`.
 - `PALIQUE_NO_TRAY` and `PALIQUE_NO_HUD` are for development only; in normal
   use the tray is provided by noctalia (or any StatusNotifierItem host).
-- After editing the config, restart the service ("Quit" menu and next toggle,
-  or `pkill -x palique`).
+- After editing the config, restart the service with `palique service restart`.
 
 ## Uninstallation
 

@@ -68,7 +68,7 @@ fn handle_connection(stream: UnixStream, tx: Sender<crate::controller::Event>) {
         }
     };
     if cmd == IpcCmd::Ping {
-        let _ = write_reply(&stream, "ok pong");
+        let _ = write_reply(&stream, &format!("ok pong {}", std::process::id()));
         return;
     }
     let (reply_tx, reply_rx): (SyncSender<String>, _) = mpsc::sync_channel(1);
@@ -126,7 +126,7 @@ fn spawn_service_detached() -> Result<(), String> {
         .try_clone()
         .map_err(|e| format!("could not duplicate the log descriptor: {e}"))?;
     Command::new(exe)
-        .arg("service")
+        .args(["service", "run"])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
@@ -136,16 +136,53 @@ fn spawn_service_detached() -> Result<(), String> {
     Ok(())
 }
 
-/// Ensures the service is alive, starting it in the background if needed.
-pub fn ensure_service() -> Result<(), String> {
-    if request("ping").is_ok() {
-        return Ok(());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStatus {
+    Running { pid: Option<u32> },
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStart {
+    AlreadyRunning { pid: Option<u32> },
+    Started { pid: Option<u32> },
+}
+
+/// Parses a `ping` reply: `ok pong <pid>` (or plain `ok pong` from an older service).
+fn parse_pong(reply: &str) -> Option<Option<u32>> {
+    if reply == "ok pong" {
+        return Some(None);
+    }
+    let pid = reply.strip_prefix("ok pong ")?.trim().parse::<u32>().ok()?;
+    Some(Some(pid))
+}
+
+/// Current service state, based on a `ping` over the socket.
+pub fn service_status() -> ServiceStatus {
+    match request("ping") {
+        Ok(reply) => match parse_pong(&reply) {
+            Some(pid) => ServiceStatus::Running { pid },
+            None => ServiceStatus::Stopped,
+        },
+        Err(_) => ServiceStatus::Stopped,
+    }
+}
+
+/// True if a live service responds to `ping`.
+pub fn service_is_alive() -> bool {
+    matches!(service_status(), ServiceStatus::Running { .. })
+}
+
+/// Starts the service in the background if it is not running yet.
+pub fn start_service() -> Result<ServiceStart, String> {
+    if let ServiceStatus::Running { pid } = service_status() {
+        return Ok(ServiceStart::AlreadyRunning { pid });
     }
     spawn_service_detached()?;
     for _ in 0..100 {
         thread::sleep(Duration::from_millis(50));
-        if request("ping").is_ok() {
-            return Ok(());
+        if let ServiceStatus::Running { pid } = service_status() {
+            return Ok(ServiceStart::Started { pid });
         }
     }
     Err(format!(
@@ -154,9 +191,27 @@ pub fn ensure_service() -> Result<(), String> {
     ))
 }
 
-/// True if a live service responds to `ping`.
-pub fn service_is_alive() -> bool {
-    matches!(request("ping"), Ok(r) if r == "ok pong")
+/// Stops the service gracefully via IPC. Returns whether it was running.
+pub fn stop_service() -> Result<bool, String> {
+    if !service_is_alive() {
+        return Ok(false);
+    }
+    let _ = request("quit");
+    for _ in 0..100 {
+        thread::sleep(Duration::from_millis(50));
+        if !service_is_alive() {
+            return Ok(true);
+        }
+    }
+    Err(format!(
+        "the service did not stop; check {}",
+        config::log_path().display()
+    ))
+}
+
+/// Ensures the service is alive, starting it in the background if needed.
+pub fn ensure_service() -> Result<(), String> {
+    start_service().map(|_| ())
 }
 
 #[cfg(test)]
@@ -185,5 +240,14 @@ mod tests {
         assert!(parse_request("").is_err());
         assert!(parse_request("toggle teleport").is_err());
         assert!(parse_request("other-thing").is_err());
+    }
+
+    #[test]
+    fn parses_pong_with_and_without_pid() {
+        assert_eq!(parse_pong("ok pong 4321"), Some(Some(4321)));
+        assert_eq!(parse_pong("ok pong"), Some(None));
+        assert_eq!(parse_pong("ok pong 12x"), None);
+        assert_eq!(parse_pong("ok pong "), None);
+        assert_eq!(parse_pong("err nope"), None);
     }
 }

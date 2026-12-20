@@ -255,15 +255,31 @@ fi
 AUTOSTART_DIR="$(niri_dir_of autostart.kdl || true)"
 if [ -n "$AUTOSTART_DIR" ]; then
     AUTOSTART="$AUTOSTART_DIR/autostart.kdl"
-    if grep -qF "$MARK_START" "$AUTOSTART"; then
-        echo "Palique autostart already present in $AUTOSTART (no changes)."
-    else
-        blockfile="$(mktemp)"
-        cat >"$blockfile" <<EOF
+    blockfile="$(mktemp)"
+    cat >"$blockfile" <<EOF
 $MARK_START
-spawn-at-startup "palique" "service"
+spawn-at-startup "palique" "service" "start"
 $MARK_END
 EOF
+    if grep -qF "$MARK_START" "$AUTOSTART"; then
+        current_block="$(mktemp)"
+        awk -v start="$MARK_START" -v end="$MARK_END" '
+            index($0, start) { in_block = 1 }
+            in_block { print }
+            in_block && index($0, end) { exit }
+        ' "$AUTOSTART" >"$current_block"
+        if cmp -s "$current_block" "$blockfile"; then
+            echo "Palique autostart already up to date in $AUTOSTART (no changes)."
+            rm -f "$current_block" "$blockfile"
+        else
+            rm -f "$current_block"
+            backup_once "$AUTOSTART"
+            replace_block "$AUTOSTART" "$blockfile"
+            CHANGED_FILES+=("$AUTOSTART")
+            echo "Palique autostart updated in $AUTOSTART."
+            rm -f "$blockfile"
+        fi
+    else
         backup_once "$AUTOSTART"
         append_block "$AUTOSTART" "$blockfile"
         CHANGED_FILES+=("$AUTOSTART")
@@ -272,7 +288,7 @@ EOF
     fi
 else
     echo "Warning: autostart.kdl not found in $NIRI_DIR; add manually:"
-    echo 'spawn-at-startup "palique" "service"'
+    echo 'spawn-at-startup "palique" "service" "start"'
 fi
 
 # Validate the niri config if something changed and the tool is available.
@@ -288,5 +304,5 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ] && command -v niri >/dev/null 2>&1 && [ -f "
     fi
 fi
 
-echo "Done. Next step: log in to niri again (or run 'palique service &')"
+echo "Done. Next step: log in to niri again (or run 'palique service start')"
 echo "and press Mod+D for your first dictation. The model will be downloaded during it."

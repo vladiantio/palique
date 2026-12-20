@@ -21,7 +21,7 @@ const HELP: &str = "\
 Palique — local voice dictation (offline)
 
 Usage:
-  palique service                          Run the service (tray + shortcuts + IPC)
+  palique service <command>                Manage the service (start|stop|status|restart|run)
   palique toggle [--cursor|--clipboard]    Start or stop a dictation
   palique copy-last                        Copy the last transcription to the clipboard
   palique type-last                        Type the last transcription at the cursor
@@ -31,7 +31,19 @@ Usage:
   palique --help                           Show this help
 
 The service starts automatically in the background when you use toggle/copy-last/type-last
-and it is not running yet.
+and it is not running yet. Run 'palique service --help' for the service commands.
+";
+
+const SERVICE_HELP: &str = "\
+Manage the Palique service.
+
+Usage:
+  palique service start    Start the service in the background
+  palique service stop     Stop the service
+  palique service status   Show whether the service is running
+  palique service restart  Restart the service (reloads the configuration)
+  palique service run      Run the service in the foreground
+  palique service --help   Show this help
 ";
 
 fn main() -> ExitCode {
@@ -45,7 +57,15 @@ fn main() -> ExitCode {
             println!("palique {VERSION}");
             0
         }
-        ["service"] => match controller::run_service() {
+        ["service"] => {
+            eprint!("{SERVICE_HELP}");
+            2
+        }
+        ["service", "--help"] | ["service", "-h"] => {
+            print!("{SERVICE_HELP}");
+            0
+        }
+        ["service", "run"] => match controller::run_service() {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("palique: error: {e}");
@@ -53,6 +73,15 @@ fn main() -> ExitCode {
                 1
             }
         },
+        ["service", "start"] => cmd_service_start(),
+        ["service", "stop"] => cmd_service_stop(),
+        ["service", "status"] => cmd_service_status(),
+        ["service", "restart"] => cmd_service_restart(),
+        ["service", other] => {
+            eprintln!("palique: unknown service command: {other}\n");
+            eprint!("{SERVICE_HELP}");
+            2
+        }
         ["setup"] => cmd_setup(),
         ["model", "download"] => cmd_model_download(),
         ["toggle"] => send_command("toggle"),
@@ -89,6 +118,87 @@ fn send_command(line: &str) -> u8 {
         }
         Err(e) => {
             eprintln!("palique: could not contact the service: {e}");
+            1
+        }
+    }
+}
+
+fn pid_suffix(pid: Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!(" (pid {pid})"),
+        None => String::new(),
+    }
+}
+
+fn cmd_service_start() -> u8 {
+    match ipc::start_service() {
+        Ok(ipc::ServiceStart::AlreadyRunning { pid }) => {
+            println!("Palique service is already running{}", pid_suffix(pid));
+            0
+        }
+        Ok(ipc::ServiceStart::Started { pid }) => {
+            println!("Palique service started{}", pid_suffix(pid));
+            0
+        }
+        Err(e) => {
+            eprintln!("palique: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_service_stop() -> u8 {
+    match ipc::stop_service() {
+        Ok(true) => {
+            println!("Palique service stopped");
+            0
+        }
+        Ok(false) => {
+            println!("Palique service is not running");
+            0
+        }
+        Err(e) => {
+            eprintln!("palique: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_service_status() -> u8 {
+    match ipc::service_status() {
+        ipc::ServiceStatus::Running { pid } => {
+            println!("running{}", pid_suffix(pid));
+            0
+        }
+        ipc::ServiceStatus::Stopped => {
+            println!("stopped");
+            1
+        }
+    }
+}
+
+fn cmd_service_restart() -> u8 {
+    match ipc::stop_service() {
+        Ok(was_running) => match ipc::start_service() {
+            Ok(ipc::ServiceStart::Started { pid }) => {
+                if was_running {
+                    println!("Palique service restarted{}", pid_suffix(pid));
+                } else {
+                    println!("Palique service started{}", pid_suffix(pid));
+                }
+                0
+            }
+            Ok(ipc::ServiceStart::AlreadyRunning { pid }) => {
+                println!("Palique service is already running{}", pid_suffix(pid));
+                0
+            }
+            Err(e) => {
+                eprintln!("palique: {e}");
+                1
+            }
+        },
+        Err(e) => {
+            eprintln!("palique: {e}");
             1
         }
     }
