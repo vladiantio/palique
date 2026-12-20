@@ -1,0 +1,237 @@
+//! StatusNotifierItem tray icon (no GTK: pure D-Bus with `ksni`).
+
+use std::sync::LazyLock;
+use std::sync::mpsc::Sender;
+
+use ksni::blocking::{Handle, TrayMethods};
+use ksni::menu::{MenuItem, StandardItem};
+use ksni::{Icon, ToolTip, Tray};
+
+use crate::config::Target;
+use crate::controller::Event;
+use crate::ipc::IpcCmd;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayState {
+    Idle,
+    Recording,
+    Transcribing,
+    Ready,
+    Error,
+}
+
+impl TrayState {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrayState::Idle => "Idle",
+            TrayState::Recording => "Recording…",
+            TrayState::Transcribing => "Transcribing…",
+            TrayState::Ready => "Ready",
+            TrayState::Error => "Error",
+        }
+    }
+}
+
+const ICON_SIZES: [i32; 2] = [22, 44];
+
+fn to_icon(rgba: &[u8], size: i32) -> Icon {
+    let mut data = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        // RGBA -> ARGB32 in network order (A, R, G, B)
+        data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+    }
+    Icon {
+        width: size,
+        height: size,
+        data,
+    }
+}
+
+macro_rules! icons_for_state {
+    ($name:ident, $state22:literal, $state44:literal) => {
+        static $name: LazyLock<Vec<Icon>> = LazyLock::new(|| {
+            vec![
+                to_icon(
+                    include_bytes!(concat!("../assets/icons/", $state22, "_22.rgba")),
+                    ICON_SIZES[0],
+                ),
+                to_icon(
+                    include_bytes!(concat!("../assets/icons/", $state44, "_44.rgba")),
+                    ICON_SIZES[1],
+                ),
+            ]
+        });
+    };
+}
+
+icons_for_state!(ICONS_IDLE, "idle", "idle");
+icons_for_state!(ICONS_RECORDING, "recording", "recording");
+icons_for_state!(ICONS_TRANSCRIBING, "transcribing", "transcribing");
+icons_for_state!(ICONS_READY, "ready", "ready");
+icons_for_state!(ICONS_ERROR, "error", "error");
+
+pub fn icons_for(state: TrayState) -> Vec<Icon> {
+    match state {
+        TrayState::Idle => ICONS_IDLE.clone(),
+        TrayState::Recording => ICONS_RECORDING.clone(),
+        TrayState::Transcribing => ICONS_TRANSCRIBING.clone(),
+        TrayState::Ready => ICONS_READY.clone(),
+        TrayState::Error => ICONS_ERROR.clone(),
+    }
+}
+
+pub struct PaliqueTray {
+    pub state: TrayState,
+    pub recording_target: Option<Target>,
+    pub has_last: bool,
+    tx: Sender<Event>,
+}
+
+impl PaliqueTray {
+    fn send(&self, cmd: IpcCmd) {
+        let _ = self.tx.send(Event::Command { cmd, reply: None });
+    }
+
+    fn item(
+        label: &str,
+        enabled: bool,
+        activate: impl Fn(&mut Self) + Send + 'static,
+    ) -> MenuItem<Self> {
+        StandardItem {
+            label: label.to_string(),
+            enabled,
+            activate: Box::new(activate),
+            ..Default::default()
+        }
+        .into()
+    }
+}
+
+impl Tray for PaliqueTray {
+    fn id(&self) -> String {
+        "palique".into()
+    }
+
+    fn title(&self) -> String {
+        "Palique".into()
+    }
+
+    fn status(&self) -> ksni::Status {
+        ksni::Status::Active
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        icons_for(self.state)
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
+            title: "Palique".into(),
+            description: self.state.label().into(),
+            ..Default::default()
+        }
+    }
+
+    /// Left click: toggles a dictation with the default target.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.send(IpcCmd::Toggle(None));
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let busy = self.state == TrayState::Transcribing;
+        let recording_cursor = self.recording_target == Some(Target::Cursor);
+        let recording_clipboard = self.recording_target == Some(Target::Clipboard);
+
+        let (primary_label, primary_enabled) = if recording_cursor {
+            ("Stop recording", true)
+        } else if recording_clipboard || busy {
+            ("Start dictation", false)
+        } else {
+            ("Start dictation", true)
+        };
+
+        let (clip_label, clip_enabled) = if recording_clipboard {
+            ("Stop recording", true)
+        } else if recording_cursor || busy {
+            ("Start clipboard dictation", false)
+        } else {
+            ("Start clipboard dictation", true)
+        };
+
+        vec![
+            Self::item(primary_label, primary_enabled, |t| {
+                t.send(IpcCmd::Toggle(None));
+            }),
+            Self::item(clip_label, clip_enabled, |t| {
+                t.send(IpcCmd::Toggle(Some(Target::Clipboard)));
+            }),
+            Self::item("Copy last transcription", self.has_last, |t| {
+                t.send(IpcCmd::CopyLast);
+            }),
+            Self::item("Insert last transcription at cursor", self.has_last, |t| {
+                t.send(IpcCmd::TypeLast);
+            }),
+            MenuItem::Separator,
+            Self::item("Quit", true, |t| {
+                let _ = t.tx.send(Event::Quit);
+            }),
+        ]
+    }
+}
+
+/// Registers the tray icon. Returns `None` if no tray is available.
+pub fn spawn(tx: Sender<Event>, initial_state: TrayState) -> Option<Handle<PaliqueTray>> {
+    if std::env::var_os("PALIQUE_NO_TRAY").is_some() {
+        return None;
+    }
+    let tray = PaliqueTray {
+        state: initial_state,
+        recording_target: None,
+        has_last: false,
+        tx,
+    };
+    match tray.assume_sni_available(true).spawn() {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!("palique: warning: could not show the tray icon: {e}");
+            None
+        }
+    }
+}
+
+/// Updates the visible fields of the tray icon.
+pub fn update(
+    handle: &Handle<PaliqueTray>,
+    state: TrayState,
+    recording_target: Option<Target>,
+    has_last: bool,
+) {
+    handle.update(|tray| {
+        tray.state = state;
+        tray.recording_target = recording_target;
+        tray.has_last = has_last;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_have_expected_argb_sizes() {
+        for state in [
+            TrayState::Idle,
+            TrayState::Recording,
+            TrayState::Transcribing,
+            TrayState::Ready,
+            TrayState::Error,
+        ] {
+            let icons = icons_for(state);
+            assert_eq!(icons.len(), 2);
+            assert_eq!(icons[0].width, 22);
+            assert_eq!(icons[0].data.len(), 22 * 22 * 4);
+            assert_eq!(icons[1].width, 44);
+            assert_eq!(icons[1].data.len(), 44 * 44 * 4);
+        }
+    }
+}

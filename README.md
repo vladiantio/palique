@@ -1,0 +1,218 @@
+# Palique
+
+Local, offline voice dictation for Linux (Wayland/niri): speak into the
+microphone, Whisper transcribes with local models on GPU or CPU, and the text is
+inserted at the cursor position or copied to the clipboard. A tray icon shows the
+state (idle, recording, transcribing, ready, or error).
+
+## Features
+
+- **Offline**: Whisper (whisper.cpp) statically linked into the binary; the
+  model is downloaded once and everything else works without a network.
+- **Lightweight**: a single executable (~55 MB with CUDA for one architecture;
+  ~4 MB in CPU-only builds), no Python, no GTK, and no heavy daemons.
+  The model is loaded on the first dictation and released from GPU/RAM after
+  `idle_unload_secs` seconds of inactivity (0 VRAM at rest).
+- **No `sudo`**: installation, configuration, model, and runtime live in user
+  space.
+- **Cursor or clipboard**: cursor insertion with the Wayland
+  `zwp_virtual_keyboard_v1` protocol (custom injector, no `wtype` or `ydotool`);
+  if insertion fails, the transcription is copied to the clipboard and a
+  notification is shown.
+- **SNI tray**: icon with states, context menu, and left click to dictate;
+  implemented with pure D-Bus (`ksni`), no graphics toolkit.
+- **Private**: audio and transcriptions are never written to disk; only the last
+  transcription is kept in memory.
+
+## Requirements
+
+- Linux with Wayland (tested on niri 26.04; the virtual keyboard protocol is
+  supported by niri, Sway, Hyprland, river, Wayfire, labwc, COSMIC…).
+- `pw-record` and `pw-play` (PipeWire), `wl-copy` (wl-clipboard), `notify-send`
+  (libnotify), and `curl` for the initial model download.
+- To build: Rust (edition 2024), CMake, a C/C++ compiler, and optionally CUDA
+  (`nvcc`) for the GPU backend.
+
+## Installation
+
+```bash
+./install.sh
+```
+
+`install.sh` does not use `sudo`. It does the following:
+
+1. Builds in release mode (with `--features cuda` if it finds `nvcc`; uses your
+   GPU's CUDA architecture via `nvidia-smi` to keep the binary small).
+2. Copies the binary to `~/.local/bin/palique`.
+3. Creates `~/.config/palique/config.toml` if it does not exist (never
+   overwrites an existing one) and the folder `~/.local/share/palique/models/`.
+4. Adds shortcuts and autostart to the niri configuration
+   (`~/.config/niri/cfg/keybinds.kdl` and `autostart.kdl`) idempotently, with a
+   `.bak` backup and validation via `niri validate` (restores on failure).
+
+If you do not want it to touch the niri configuration (or want to review it first):
+
+```bash
+./install.sh --no-niri
+```
+
+Other options:
+
+- `PALIQUE_CUDA=0 ./install.sh` — build for CPU only (~4 MB binary, no CUDA
+  dependencies).
+- `CMAKE_CUDA_ARCHITECTURES=86 ./install.sh` — set the CUDA architectures.
+
+After applying the niri integration, restart the session (or run
+`palique service &`) to get the tray icon.
+
+### Shortcuts and autostart added to niri
+
+```kdl
+// >>> palique
+Mod+D hotkey-overlay-title="Palique: dictate (cursor)" { spawn-sh "palique toggle --cursor"; }
+Mod+Shift+D hotkey-overlay-title="Palique: dictate (clipboard)" { spawn-sh "palique toggle --clipboard"; }
+// <<< palique
+```
+
+```kdl
+// >>> palique
+spawn-at-startup "palique" "service"
+// <<< palique
+```
+
+## Model
+
+The default model is `large-v3-turbo-q5_0` (~570 MB) from
+<https://huggingface.co/ggerganov/whisper.cpp>. It is downloaded automatically on
+the first dictation (with a notification) to `~/.local/share/palique/models/`,
+or explicitly:
+
+```bash
+palique model download   # download the configured model
+palique setup            # create the default config (if missing) and download the model
+```
+
+You can use another model by changing `model.name` in the config (for example
+`small-q5_1` or `medium-q5_0`; the file is `ggml-<name>.bin` from the same repo).
+
+## Usage
+
+- **`Mod+D`**: start or stop a dictation that inserts at the cursor.
+- **`Mod+Shift+D`**: start or stop a dictation that copies to the clipboard.
+- **Tray**: left click toggles a dictation with the default target; right click
+  opens the menu (Start dictation/Stop recording, Start clipboard dictation/Stop
+  recording, Copy last transcription, Insert last transcription at cursor, Quit).
+- **Tray icon states**: idle (gray microphone), recording (red), transcribing
+  (amber), ready (green, ~1.5 s after delivery), and error (red with "!",
+  persists until the next dictation).
+
+### CLI
+
+| Command | Description |
+| --- | --- |
+| `palique service` | Run the service in the foreground (tray, shortcuts, and IPC). |
+| `palique toggle [--cursor\|--clipboard]` | Start or stop a dictation. Without options, uses `delivery.default_target`. |
+| `palique copy-last` | Copy the last transcription to the clipboard. |
+| `palique type-last` | Type the last transcription at the cursor. |
+| `palique setup` | Create the default configuration if missing and download the model. |
+| `palique model download` | Download the configured model. |
+| `palique --version` / `--help` | Version / help. |
+
+`toggle`, `copy-last`, and `type-last` start the service in the background if it
+is not running yet. The service listens on `$XDG_RUNTIME_DIR/palique/palique.sock`
+and writes its log to `$XDG_RUNTIME_DIR/palique/service.log`.
+
+### Dictation rules
+
+- Recording ends when toggle is pressed again or when
+  `audio.max_duration_secs` is reached (5 min by default; 0 = no cap).
+- If no voice is detected (energy gate), nothing is delivered and a notification
+  is shown; this avoids Whisper hallucinations on silence/noise.
+- Pressing toggle while transcribing is ignored.
+- The delivered text is Whisper's output trimmed; optionally a trailing space is
+  added with `trailing_space = true`.
+
+## Configuration
+
+`~/.config/palique/config.toml` (reloaded when the service restarts: use
+"Quit" in the tray and the next `toggle` relaunches it):
+
+```toml
+# Palique configuration
+
+# Transcription language: "es", "en", ... or "auto" to detect it.
+language = "es"
+
+# Add a trailing space to every delivered transcription.
+trailing_space = false
+
+[audio]
+# Microphone PipeWire node name or id; empty = system default microphone.
+device = ""
+# Safety cap per dictation, in seconds (0 = no cap).
+max_duration_secs = 300
+# Short beep when starting and stopping recording.
+beep = false
+
+[model]
+# Whisper model from https://huggingface.co/ggerganov/whisper.cpp (ggml-<name>.bin file).
+name = "large-v3-turbo-q5_0"
+# Seconds of inactivity after which the model is released from GPU/RAM (0 = never release).
+idle_unload_secs = 120
+# Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
+device = "auto"
+
+[delivery]
+# Target of `palique toggle` with no options and of the left click in the tray:
+# "cursor" or "clipboard".
+default_target = "cursor"
+```
+
+To choose a microphone, look at the available sources with `pactl list short sources`
+and put its name (for example `alsa_input.pci-0000_00_1f.3.analog-stereo`) in
+`audio.device`.
+
+## Architecture
+
+- `src/controller.rs`: dictation state machine and event dispatch
+  (IPC, tray, timers, engine results).
+- `src/engine.rs`: dedicated Whisper engine thread; lazy model loading,
+  inference, and release after inactivity.
+- `src/audio.rs`: in-memory capture with `pw-record --raw` (16 kHz mono s16),
+  energy gate, and optional beeps.
+- `src/inject.rs`: Wayland client for the `zwp_virtual_keyboard_v1` protocol;
+  generates an ephemeral XKB keymap per batch of characters and types.
+- `src/clipboard.rs`: delivery via `wl-copy`.
+- `src/download.rs`: resumable model download with `curl`.
+- `src/tray.rs`: StatusNotifierItem and D-Bus menu with `ksni` and embedded RGBA
+  icons.
+- `src/ipc.rs`: line protocol over a Unix socket and lazy service startup.
+- `src/config.rs`: TOML configuration and XDG paths.
+
+Decisions are recorded in [`docs/adr/`](docs/adr/) and the domain vocabulary in
+[`GLOSSARY.md`](GLOSSARY.md).
+
+## Development
+
+```bash
+cargo build --release --features cuda   # requires CMAKE_CUDA_ARCHITECTURES and WHISPER_DONT_GENERATE_BINDINGS=1
+cargo build --release                   # CPU only
+cargo test                              # unit tests
+python3 tools/gen_icons.py              # regenerate icons and beeps in assets/
+```
+
+- For tests without tray: `PALIQUE_NO_TRAY=1 palique service`.
+- `PALIQUE_NO_TRAY` is for development only; in normal use the tray is provided
+  by noctalia (or any StatusNotifierItem host).
+- After editing the config, restart the service ("Quit" menu and next toggle,
+  or `pkill -x palique`).
+
+## Uninstallation
+
+```bash
+rm -f ~/.local/bin/palique
+rm -rf ~/.config/palique ~/.local/share/palique
+```
+
+And remove the blocks between `// >>> palique` and `// <<< palique` from
+`~/.config/niri/cfg/keybinds.kdl` and `autostart.kdl` (or restore the `.bak` files).

@@ -1,0 +1,25 @@
+[package]
+name = "palique"
+version = "0.1.0"
+edition = "2024"
+description = "Local voice dictation: speak into the microphone and get text at the cursor or on the clipboard"
+
+[features]
+default = []
+cuda = ["whisper-rs/cuda"]
+
+[dependencies]
+whisper-rs = "0.16.0"
+ksni = { version = "0.3.9", features = ["blocking"] }
+wayland-client = "0.31.15"
+wayland-backend = "0.3.17"
+wayland-scanner = "0.31.11"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
