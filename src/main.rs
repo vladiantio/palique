@@ -6,6 +6,7 @@ mod config;
 mod controller;
 mod download;
 mod engine;
+mod hud;
 mod inject;
 mod ipc;
 mod notify;

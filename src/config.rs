@@ -39,6 +39,129 @@ impl fmt::Display for Target {
     }
 }
 
+/// HUD position on screen (layer-shell anchor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudPosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl HudPosition {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top-left" => Some(Self::TopLeft),
+            "top-center" => Some(Self::TopCenter),
+            "top-right" => Some(Self::TopRight),
+            "center-left" => Some(Self::CenterLeft),
+            "center" => Some(Self::Center),
+            "center-right" => Some(Self::CenterRight),
+            "bottom-left" => Some(Self::BottomLeft),
+            "bottom-center" => Some(Self::BottomCenter),
+            "bottom-right" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopCenter => "top-center",
+            Self::TopRight => "top-right",
+            Self::CenterLeft => "center-left",
+            Self::Center => "center",
+            Self::CenterRight => "center-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomCenter => "bottom-center",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+}
+
+impl Default for HudPosition {
+    fn default() -> Self {
+        Self::BottomCenter
+    }
+}
+
+fn deserialize_hud_position<'de, D>(deserializer: D) -> Result<HudPosition, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    HudPosition::parse(&raw).ok_or_else(|| {
+        serde::de::Error::custom(format!(
+            "invalid HUD position {raw:?}; use top-left, top-center, top-right, center-left, center, center-right, bottom-left, bottom-center, or bottom-right"
+        ))
+    })
+}
+
+pub const DEFAULT_HUD_BAR_COLOR: &str = "#E5484D";
+pub const DEFAULT_HUD_BACKGROUND_COLOR: &str = "#000000";
+
+/// Converts a hexadecimal color `#RRGGBB` to RGB.
+pub fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// HUD configuration with waveform during recording.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HudConfig {
+    pub enabled: bool,
+    pub width: u32,
+    pub height: u32,
+    #[serde(deserialize_with = "deserialize_hud_position")]
+    pub position: HudPosition,
+    pub margin: u32,
+    pub bars: u32,
+    pub monitor: String,
+    pub bar_color: String,
+    pub background_color: String,
+    pub background_opacity: f32,
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            width: 320,
+            height: 64,
+            position: HudPosition::BottomCenter,
+            margin: 48,
+            bars: 36,
+            monitor: String::new(),
+            bar_color: DEFAULT_HUD_BAR_COLOR.into(),
+            background_color: DEFAULT_HUD_BACKGROUND_COLOR.into(),
+            background_opacity: 0.7,
+        }
+    }
+}
+
+impl HudConfig {
+    pub fn bar_rgb(&self) -> [u8; 3] {
+        parse_hex_color(&self.bar_color).unwrap_or([0xE5, 0x48, 0x4D])
+    }
+
+    pub fn background_rgb(&self) -> [u8; 3] {
+        parse_hex_color(&self.background_color).unwrap_or([0x00, 0x00, 0x00])
+    }
+}
+
 fn deserialize_target<'de, D>(deserializer: D) -> Result<Target, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -70,6 +193,7 @@ pub struct Config {
     pub audio: AudioConfig,
     pub model: ModelConfig,
     pub delivery: DeliveryConfig,
+    pub hud: HudConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,6 +232,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             model: ModelConfig::default(),
             delivery: DeliveryConfig::default(),
+            hud: HudConfig::default(),
         }
     }
 }
@@ -168,6 +293,46 @@ impl Config {
         {
             return Err(format!("invalid model.name: {:?}", self.model.name));
         }
+        let hud = &self.hud;
+        if !(120..=3840).contains(&hud.width) {
+            return Err(format!(
+                "hud.width out of range (120–3840): {}",
+                hud.width
+            ));
+        }
+        if !(24..=512).contains(&hud.height) {
+            return Err(format!(
+                "hud.height out of range (24–512): {}",
+                hud.height
+            ));
+        }
+        if hud.margin > 1000 {
+            return Err(format!(
+                "hud.margin out of range (0–1000): {}",
+                hud.margin
+            ));
+        }
+        if !(8..=128).contains(&hud.bars) {
+            return Err(format!("hud.bars out of range (8–128): {}", hud.bars));
+        }
+        if parse_hex_color(&hud.bar_color).is_none() {
+            return Err(format!(
+                "invalid hud.bar_color: {:?} (use #RRGGBB)",
+                hud.bar_color
+            ));
+        }
+        if parse_hex_color(&hud.background_color).is_none() {
+            return Err(format!(
+                "invalid hud.background_color: {:?} (use #RRGGBB)",
+                hud.background_color
+            ));
+        }
+        if !hud.background_opacity.is_finite() || !(0.0..=1.0).contains(&hud.background_opacity) {
+            return Err(format!(
+                "hud.background_opacity must be between 0.0 and 1.0: {}",
+                hud.background_opacity
+            ));
+        }
         Ok(())
     }
 
@@ -183,7 +348,7 @@ impl Config {
 }
 
 /// Commented template written on first installation.
-pub const DEFAULT_CONFIG_TOML: &str = r#"# Palique configuration
+pub const DEFAULT_CONFIG_TOML: &str = r##"# Palique configuration
 
 # Transcription language: "es", "en", ... or "auto" to detect it.
 language = "es"
@@ -211,7 +376,27 @@ device = "auto"
 # Target of `palique toggle` with no options and of the left click in the tray:
 # "cursor" or "clipboard".
 default_target = "cursor"
-"#;
+
+[hud]
+# Show the real-time waveform HUD during recording.
+enabled = true
+# Size in logical pixels (width 120–3840, height 24–512).
+width = 320
+height = 64
+# Position: top-left, top-center, top-right, center-left, center,
+# center-right, bottom-left, bottom-center, or bottom-right ("center" ignores margin).
+position = "bottom-center"
+# Margin in logical pixels from anchored edges (0–1000).
+margin = 48
+# Number of waveform bars (8–128).
+bars = 36
+# Monitor to show it on: empty = all; or exact output name (e.g. "DP-1").
+monitor = ""
+# Hexadecimal colors #RRGGBB and background opacity (0.0–1.0).
+bar_color = "#E5484D"
+background_color = "#000000"
+background_opacity = 0.7
+"##;
 
 fn home_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME")
@@ -325,6 +510,16 @@ mod tests {
         assert_eq!(cfg.model.idle_unload_secs, 120);
         assert_eq!(cfg.model.device, ModelDevice::Auto);
         assert_eq!(cfg.delivery.default_target, Target::Cursor);
+        assert!(cfg.hud.enabled);
+        assert_eq!(cfg.hud.width, 320);
+        assert_eq!(cfg.hud.height, 64);
+        assert_eq!(cfg.hud.position, HudPosition::BottomCenter);
+        assert_eq!(cfg.hud.margin, 48);
+        assert_eq!(cfg.hud.bars, 36);
+        assert_eq!(cfg.hud.monitor, "");
+        assert_eq!(cfg.hud.bar_color, "#E5484D");
+        assert_eq!(cfg.hud.background_color, "#000000");
+        assert!((cfg.hud.background_opacity - 0.7).abs() < 1e-6);
     }
 
     #[test]
@@ -334,6 +529,60 @@ mod tests {
         assert_eq!(Target::parse("telepathy"), None);
         let bad: Result<Config, _> = toml::from_str("[delivery]\ndefault_target = \"telepathy\"\n");
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn parses_hud_positions_and_colors() {
+        for pos in [
+            "top-left",
+            "top-center",
+            "top-right",
+            "center-left",
+            "center",
+            "center-right",
+            "bottom-left",
+            "bottom-center",
+            "bottom-right",
+        ] {
+            assert_eq!(HudPosition::parse(pos).map(|p| p.as_str()), Some(pos));
+        }
+        assert_eq!(HudPosition::parse("up"), None);
+        assert_eq!(parse_hex_color("#E5484D"), Some([0xE5, 0x48, 0x4D]));
+        assert_eq!(parse_hex_color("#00ff00"), Some([0, 255, 0]));
+        assert_eq!(parse_hex_color("E5484D"), None);
+        assert_eq!(parse_hex_color("#E5484"), None);
+        assert_eq!(parse_hex_color("#GGGGGG"), None);
+        let bad: Result<Config, _> = toml::from_str("[hud]\nposition = \"up\"\n");
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn validates_hud_ranges() {
+        let mut cfg = Config::default();
+        cfg.hud.width = 100;
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.hud.height = 600;
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.hud.margin = 1001;
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.hud.bars = 200;
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.hud.bar_color = "red".into();
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.hud.background_opacity = 1.5;
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config::default();
+        cfg.hud.width = 120;
+        cfg.hud.height = 24;
+        cfg.hud.margin = 0;
+        cfg.hud.bars = 128;
+        cfg.hud.background_opacity = 1.0;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

@@ -98,6 +98,26 @@ device = "auto"
 # Target of `palique toggle` with no options and of the left click in the tray:
 # "cursor" or "clipboard".
 default_target = "cursor"
+
+[hud]
+# Show the real-time waveform HUD during recording.
+enabled = true
+# Size in logical pixels (width 120–3840, height 24–512).
+width = 320
+height = 64
+# Position: top-left, top-center, top-right, center-left, center,
+# center-right, bottom-left, bottom-center, or bottom-right ("center" ignores margin).
+position = "bottom-center"
+# Margin in logical pixels from anchored edges (0–1000).
+margin = 48
+# Number of waveform bars (8–128).
+bars = 36
+# Monitor to show it on: empty = all; or exact output name (e.g. "DP-1").
+monitor = ""
+# Hexadecimal colors #RRGGBB and background opacity (0.0–1.0).
+bar_color = "#E5484D"
+background_color = "#000000"
+background_opacity = 0.7
 EOF
     echo "Configuration created at $CONFIG_FILE"
 else

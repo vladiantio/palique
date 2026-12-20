@@ -21,6 +21,9 @@ state (idle, recording, transcribing, ready, or error).
   notification is shown.
 - **SNI tray**: icon with states, context menu, and left click to dictate;
   implemented with pure D-Bus (`ksni`), no graphics toolkit.
+- **Waveform HUD**: while recording, a Wayland overlay (`wlr-layer-shell`) shows
+  a real-time waveform without stealing focus or clicks; it hides when recording
+  stops. Drawn in software with SHM buffers, no GTK or external dependencies.
 - **Private**: audio and transcriptions are never written to disk; only the last
   transcription is kept in memory.
 
@@ -105,6 +108,9 @@ You can use another model by changing `model.name` in the config (for example
 - **Tray icon states**: idle (gray microphone), recording (red), transcribing
   (amber), ready (green, ~1.5 s after delivery), and error (red with "!",
   persists until the next dictation).
+- **HUD**: only visible during Recording, on all monitors or only the one
+  specified in `hud.monitor`; if Wayland or the overlay is not available, a
+  warning is logged and dictation keeps working.
 
 ### CLI
 
@@ -166,6 +172,26 @@ device = "auto"
 # Target of `palique toggle` with no options and of the left click in the tray:
 # "cursor" or "clipboard".
 default_target = "cursor"
+
+[hud]
+# Show the real-time waveform HUD during recording.
+enabled = true
+# Size in logical pixels (width 120–3840, height 24–512).
+width = 320
+height = 64
+# Position: top-left, top-center, top-right, center-left, center,
+# center-right, bottom-left, bottom-center, or bottom-right ("center" ignores margin).
+position = "bottom-center"
+# Margin in logical pixels from anchored edges (0–1000).
+margin = 48
+# Number of waveform bars (8–128).
+bars = 36
+# Monitor to show it on: empty = all; or exact output name (e.g. "DP-1").
+monitor = ""
+# Hexadecimal colors #RRGGBB and background opacity (0.0–1.0).
+bar_color = "#E5484D"
+background_color = "#000000"
+background_opacity = 0.7
 ```
 
 To choose a microphone, look at the available sources with `pactl list short sources`
@@ -180,6 +206,8 @@ and put its name (for example `alsa_input.pci-0000_00_1f.3.analog-stereo`) in
   inference, and release after inactivity.
 - `src/audio.rs`: in-memory capture with `pw-record --raw` (16 kHz mono s16),
   energy gate, and optional beeps.
+- `src/hud.rs`: Wayland overlay `wlr-layer-shell` with software-drawn SHM
+  buffers; amplitude history with smoothing and automatic gain.
 - `src/inject.rs`: Wayland client for the `zwp_virtual_keyboard_v1` protocol;
   generates an ephemeral XKB keymap per batch of characters and types.
 - `src/clipboard.rs`: delivery via `wl-copy`.
@@ -202,8 +230,9 @@ python3 tools/gen_icons.py              # regenerate icons and beeps in assets/
 ```
 
 - For tests without tray: `PALIQUE_NO_TRAY=1 palique service`.
-- `PALIQUE_NO_TRAY` is for development only; in normal use the tray is provided
-  by noctalia (or any StatusNotifierItem host).
+- For tests without HUD: `PALIQUE_NO_HUD=1 palique service`.
+- `PALIQUE_NO_TRAY` and `PALIQUE_NO_HUD` are for development only; in normal
+  use the tray is provided by noctalia (or any StatusNotifierItem host).
 - After editing the config, restart the service ("Quit" menu and next toggle,
   or `pkill -x palique`).
 

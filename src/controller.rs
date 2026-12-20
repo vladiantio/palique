@@ -12,6 +12,7 @@ use ksni::blocking::Handle;
 use crate::audio::{self, Beep, Recorder};
 use crate::config::{self, Config, Target};
 use crate::engine::{self, EngineRequest};
+use crate::hud::{self, Hud};
 use crate::ipc::{self, IpcCmd};
 use crate::tray::{self, PaliqueTray, TrayState};
 use crate::{clipboard, download, inject, notify};
@@ -41,6 +42,7 @@ enum Phase {
         id: u64,
         target: Target,
         rec: Recorder,
+        hud: Option<Hud>,
     },
     Transcribing {
         id: u64,
@@ -170,10 +172,22 @@ impl Service {
                 let target = requested.unwrap_or(self.cfg.delivery.default_target);
                 let id = self.next_id;
                 self.next_id += 1;
-                match Recorder::start(&self.cfg.audio.device) {
+                let (level_tx, level_rx) = if hud::enabled(&self.cfg.hud) {
+                    let (tx, rx) = mpsc::channel();
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+                match Recorder::start(&self.cfg.audio.device, level_tx) {
                     Ok(rec) => {
+                        let hud = level_rx.and_then(|rx| hud::spawn(self.cfg.hud.clone(), rx));
                         self.ready_generation += 1;
-                        self.phase = Phase::Recording { id, target, rec };
+                        self.phase = Phase::Recording {
+                            id,
+                            target,
+                            rec,
+                            hud,
+                        };
                         self.set_tray(TrayState::Recording, Some(target));
                         if self.cfg.audio.beep {
                             audio::play_beep(Beep::Start);
@@ -209,10 +223,18 @@ impl Service {
 
     fn stop_recording(&mut self) {
         let prev = std::mem::replace(&mut self.phase, Phase::Idle);
-        let Phase::Recording { id, target, rec } = prev else {
+        let Phase::Recording {
+            id,
+            target,
+            rec,
+            hud,
+        } = prev
+        else {
             self.phase = prev;
             return;
         };
+        // The HUD hides before switching to Transcribing.
+        drop(hud);
         let samples = rec.stop();
         if self.cfg.audio.beep {
             audio::play_beep(Beep::Stop);
@@ -359,7 +381,8 @@ impl Service {
     }
 
     fn shutdown(&mut self) -> ! {
-        if let Phase::Recording { rec, .. } = std::mem::replace(&mut self.phase, Phase::Idle) {
+        if let Phase::Recording { rec, hud, .. } = std::mem::replace(&mut self.phase, Phase::Idle) {
+            drop(hud);
             drop(rec);
         }
         if let Some(handle) = &self.tray {

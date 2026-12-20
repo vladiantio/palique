@@ -2,11 +2,56 @@
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use crate::config;
 
 pub const SAMPLE_RATE: usize = 16_000;
+/// Samples per level frame for the HUD (20 ms).
+pub const RMS_FRAME_SAMPLES: usize = SAMPLE_RATE / 50;
+
+/// Converts s16le PCM into per-frame RMS and sends it to the HUD (amplitude only).
+struct LevelMeter {
+    tx: Option<Sender<f32>>,
+    pending_low: Option<u8>,
+    sum_sq: f64,
+    samples: usize,
+}
+
+impl LevelMeter {
+    fn new(tx: Option<Sender<f32>>) -> Self {
+        Self {
+            tx,
+            pending_low: None,
+            sum_sq: 0.0,
+            samples: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.tx.is_none() {
+            return;
+        }
+        for &byte in bytes {
+            let Some(low) = self.pending_low.take() else {
+                self.pending_low = Some(byte);
+                continue;
+            };
+            let sample = i16::from_le_bytes([low, byte]) as f32 / 32768.0;
+            self.sum_sq += (sample as f64) * (sample as f64);
+            self.samples += 1;
+            if self.samples == RMS_FRAME_SAMPLES {
+                let rms = (self.sum_sq / RMS_FRAME_SAMPLES as f64).sqrt() as f32;
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(rms);
+                }
+                self.sum_sq = 0.0;
+                self.samples = 0;
+            }
+        }
+    }
+}
 
 /// Recording in progress. Audio lives only in memory (never written to disk).
 pub struct Recorder {
@@ -15,7 +60,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(device: &str) -> Result<Self, String> {
+    pub fn start(device: &str, level_tx: Option<Sender<f32>>) -> Result<Self, String> {
         let mut cmd = Command::new("pw-record");
         cmd.args([
             "--raw",
@@ -41,10 +86,14 @@ impl Recorder {
         let reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
+            let mut meter = LevelMeter::new(level_tx);
             loop {
                 match stdout.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        meter.push(&chunk[..n]);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
@@ -170,5 +219,28 @@ mod tests {
     fn speech_gate_accepts_voice() {
         assert!(has_speech(&constant_frames(10, 0.1)));
         assert!(has_speech(&constant_frames(40, 0.05)));
+    }
+
+    #[test]
+    fn level_meter_emits_rms_per_frame() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let mut meter = LevelMeter::new(Some(tx));
+        let mut frame = Vec::new();
+        for i in 0..RMS_FRAME_SAMPLES {
+            let sample: i16 = if i % 2 == 0 { 16_384 } else { -16_384 };
+            frame.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut two_frames = frame.clone();
+        two_frames.extend_from_slice(&frame);
+        // Split at odd boundaries to test byte carry-over.
+        meter.push(&two_frames[..7]);
+        meter.push(&two_frames[7..500]);
+        meter.push(&two_frames[500..]);
+        let first = rx.recv().unwrap();
+        let second = rx.recv().unwrap();
+        assert!((first - 0.5).abs() < 1e-3);
+        assert!((second - 0.5).abs() < 1e-3);
+        assert!(rx.try_recv().is_err());
     }
 }
