@@ -50,3 +50,15 @@ _Avoid_: daemon
 **State**:
 Palique's situation reflected in the tray icon: idle, recording, transcribing, ready, or error.
 _Avoid_: mode
+
+**Streaming backend**:
+Transcription engine that processes audio while recording instead of waiting for Delivery (Nemotron 3.5 over NeMo-Speech.cpp).
+_Avoid_: live mode, realtime mode
+
+**Committed text**:
+Part of a streaming Transcription already delivered to the cursor or accumulated for Clipboard delivery; it is never retracted.
+_Avoid_: stable text
+
+**Pending text**:
+Partial hypothesis of the Streaming backend not yet Committed, shown in the HUD.
+_Avoid_: preview text

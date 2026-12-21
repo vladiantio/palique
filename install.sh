@@ -6,7 +6,12 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/palique"
 CONFIG_FILE="${CONFIG_DIR}/config.toml"
-MODELS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/palique/models"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/palique"
+MODELS_DIR="${DATA_DIR}/models"
+NEMO_DIR="${DATA_DIR}/nemo-speech"
+NEMO_VERSION="${PALIQUE_NEMO_VERSION:-0.3.1}"
+STREAMING_MODEL="nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+STREAMING_MODEL_URL="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/main/${STREAMING_MODEL}"
 NIRI_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/niri"
 WITH_NIRI=1
 MARK_START="// >>> palique"
@@ -20,6 +25,9 @@ Builds Palique in release mode (with CUDA if nvcc is available), installs the
 binary at ~/.local/bin/palique, creates ~/.config/palique/config.toml if it does
 not exist, and prepares ~/.local/share/palique/models.
 
+It also installs the NeMo-Speech.cpp runtime and downloads the Nemotron 3.5
+streaming model in user space for the optional streaming backend.
+
 Without --no-niri, it also adds the shortcuts and autostart entry to the niri
 configuration (~/.config/niri/cfg/keybinds.kdl and autostart.kdl) idempotently
 and with a .bak backup. If niri validation fails, it restores the backup.
@@ -27,9 +35,10 @@ and with a .bak backup. If niri validation fails, it restores the backup.
 Optional variables:
   PALIQUE_CUDA=0            Build for CPU only (no CUDA)
   CMAKE_CUDA_ARCHITECTURES  CUDA architectures (defaults to your GPU's)
+  PALIQUE_STREAMING=0       Skip the NeMo-Speech.cpp runtime and streaming model
+  PALIQUE_NEMO_VERSION      NeMo-Speech.cpp release version (default: 0.3.1)
 
-It does not use sudo or download the model: the model is downloaded on the first
-dictation or with `palique model download`.
+It never uses sudo.
 EOF
 }
 
@@ -94,6 +103,18 @@ idle_unload_secs = 120
 # Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
 device = "auto"
 
+[engine]
+# Transcription backend: "whisper" (record, then transcribe) or "nemotron" (streaming).
+backend = "whisper"
+
+[streaming]
+# Nemotron 3.5 ASR Streaming model (GGUF from Hugging Face).
+model = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+# Streaming latency in ms: 80, 160, 320, 560, or 1120.
+chunk_ms = 320
+# Trailing silence in ms that finalizes an utterance while streaming.
+endpoint_ms = 800
+
 [delivery]
 # Target of `palique toggle` with no options and of the left click in the tray:
 # "cursor" or "clipboard".
@@ -122,6 +143,109 @@ EOF
     echo "Configuration created at $CONFIG_FILE"
 else
     echo "Existing configuration kept: $CONFIG_FILE"
+fi
+
+# ── 3b. Streaming backend runtime and model (user space, no sudo) ────────────
+install_nemo_sdk() {
+    local arch backend identity marker archive url tmp expected actual
+    case "$(uname -s)/$(uname -m)" in
+        Linux/x86_64|Linux/amd64) arch=x86_64 ;;
+        Linux/aarch64|Linux/arm64) arch=aarch64 ;;
+        *)
+            echo "Warning: NeMo-Speech.cpp prebuilt archives are not available for $(uname -s)/$(uname -m)." >&2
+            return 1
+            ;;
+    esac
+    backend=cpu
+    if [ "${PALIQUE_CUDA:-auto}" != "0" ] && command -v nvidia-smi >/dev/null 2>&1 && [ "$arch" = x86_64 ]; then
+        backend=cuda
+    fi
+    identity="${NEMO_VERSION} ${arch} ${backend}"
+    marker="${NEMO_DIR}/.palique-sdk"
+    if [ -f "${NEMO_DIR}/lib/libnemo_speech_asr_c.so" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = "$identity" ]; then
+        echo "NeMo-Speech.cpp ${NEMO_VERSION} (${backend}) already installed at ${NEMO_DIR}."
+        return 0
+    fi
+    archive="nemo-speech-${NEMO_VERSION}-linux-${arch}-${backend}.tar.gz"
+    url="https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v${NEMO_VERSION}/${archive}"
+    echo "Downloading NeMo-Speech.cpp ${NEMO_VERSION} (${backend})…"
+    mkdir -p "${DATA_DIR}" || return 1
+    tmp="$(mktemp -d "${DATA_DIR}/.nemo-speech.XXXXXX")" || return 1
+    if ! curl --fail --location --silent --show-error --retry 3 \
+        --output "${tmp}/${archive}" "$url"; then
+        echo "Warning: could not download ${url}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    if ! curl --fail --location --silent --show-error --retry 3 \
+        --output "${tmp}/${archive}.sha256" "${url}.sha256"; then
+        echo "Warning: could not download the checksum for ${archive}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    expected="$(awk 'NR == 1 { print $1 }' "${tmp}/${archive}.sha256")"
+    actual="$(sha256sum "${tmp}/${archive}" | awk '{ print $1 }')"
+    if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+        echo "Warning: checksum mismatch for ${archive}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    mkdir -p "${tmp}/extract" || { rm -rf "$tmp"; return 1; }
+    if ! tar -xzf "${tmp}/${archive}" -C "${tmp}/extract" --strip-components=1; then
+        echo "Warning: could not extract ${archive}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [ ! -e "${tmp}/extract/lib/libnemo_speech_asr_c.so" ]; then
+        echo "Warning: ${archive} does not contain the expected ASR C API library." >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    rm -rf "$NEMO_DIR"
+    if ! mv "${tmp}/extract" "$NEMO_DIR"; then
+        echo "Warning: could not install NeMo-Speech.cpp at ${NEMO_DIR}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    printf '%s\n' "$identity" >"$NEMO_DIR/.palique-sdk"
+    rm -rf "$tmp"
+    echo "NeMo-Speech.cpp ${NEMO_VERSION} installed at ${NEMO_DIR}."
+    return 0
+}
+
+download_streaming_model() {
+    local model_path="${MODELS_DIR}/${STREAMING_MODEL}"
+    if [ -s "$model_path" ]; then
+        echo "Streaming model already present at ${model_path}."
+        return 0
+    fi
+    mkdir -p "$MODELS_DIR" || return 1
+    echo "Downloading streaming model ${STREAMING_MODEL} (~742 MB, one time)…"
+    if ! curl --fail --location --silent --show-error --retry 3 --continue-at - \
+        --output "${model_path}.part" "$STREAMING_MODEL_URL"; then
+        echo "Warning: could not download ${STREAMING_MODEL_URL}" >&2
+        [ -s "${model_path}.part" ] || rm -f "${model_path}.part"
+        return 1
+    fi
+    if [ ! -s "${model_path}.part" ]; then
+        rm -f "${model_path}.part"
+        echo "Warning: the ${STREAMING_MODEL} download was empty" >&2
+        return 1
+    fi
+    mv "${model_path}.part" "$model_path" || return 1
+    echo "Streaming model ready at ${model_path}."
+    return 0
+}
+
+if [ "${PALIQUE_STREAMING:-1}" != "0" ]; then
+    if ! install_nemo_sdk; then
+        echo "Warning: streaming backend runtime not installed; Whisper still works. Retry with ./install.sh later." >&2
+    fi
+    if ! download_streaming_model; then
+        echo "Warning: streaming model not downloaded; run 'palique model download' with engine.backend = \"nemotron\" later." >&2
+    fi
+else
+    echo "PALIQUE_STREAMING=0: skipping NeMo-Speech.cpp runtime and streaming model."
 fi
 
 # ── 4. niri integration (optional, idempotent, with backup) ──────────────────
@@ -305,4 +429,4 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ] && command -v niri >/dev/null 2>&1 && [ -f "
 fi
 
 echo "Done. Next step: log in to niri again (or run 'palique service start')"
-echo "and press Mod+D for your first dictation. The model will be downloaded during it."
+echo "and press Mod+D for your first dictation. Whisper is downloaded on first use if configured."

@@ -1,5 +1,6 @@
-//! Palique — local, offline voice dictation with Whisper on GPU or CPU.
+//! Palique — local, offline voice dictation (Whisper batch or Nemotron streaming).
 
+mod agreement;
 mod audio;
 mod clipboard;
 mod config;
@@ -9,7 +10,9 @@ mod engine;
 mod hud;
 mod inject;
 mod ipc;
+mod nemo;
 mod notify;
+mod streaming;
 mod tray;
 mod util;
 
@@ -48,7 +51,12 @@ Usage:
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    let code = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["--help"] | ["-h"] | [] => {
             print!("{HELP}");
             0
@@ -206,8 +214,14 @@ fn cmd_service_restart() -> u8 {
 
 fn cmd_setup() -> u8 {
     match config::write_default_config_if_missing() {
-        Ok(true) => println!("Configuration created at {}", config::config_path().display()),
-        Ok(false) => println!("Existing configuration: {}", config::config_path().display()),
+        Ok(true) => println!(
+            "Configuration created at {}",
+            config::config_path().display()
+        ),
+        Ok(false) => println!(
+            "Existing configuration: {}",
+            config::config_path().display()
+        ),
         Err(e) => {
             eprintln!("palique: {e}");
             return 1;
@@ -221,19 +235,13 @@ fn cmd_setup() -> u8 {
         }
     };
     if let Err(e) = std::fs::create_dir_all(config::models_dir()) {
-        eprintln!("palique: could not create {}: {e}", config::models_dir().display());
+        eprintln!(
+            "palique: could not create {}: {e}",
+            config::models_dir().display()
+        );
         return 1;
     }
-    match download::ensure_model(&cfg.model.name, false) {
-        Ok(path) => {
-            println!("Model ready at {}", path.display());
-            0
-        }
-        Err(e) => {
-            eprintln!("palique: {e}");
-            1
-        }
-    }
+    download_configured_model(&cfg)
 }
 
 fn cmd_model_download() -> u8 {
@@ -244,7 +252,17 @@ fn cmd_model_download() -> u8 {
             return 1;
         }
     };
-    match download::ensure_model(&cfg.model.name, false) {
+    download_configured_model(&cfg)
+}
+
+fn download_configured_model(cfg: &config::Config) -> u8 {
+    let result = match cfg.engine.backend {
+        config::EngineBackend::Whisper => download::ensure_model(&cfg.model.name, false),
+        config::EngineBackend::Nemotron => {
+            download::ensure_streaming_model(&cfg.streaming.model, false)
+        }
+    };
+    match result {
         Ok(path) => {
             println!("Model ready at {}", path.display());
             0

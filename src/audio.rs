@@ -10,6 +10,58 @@ use crate::config;
 pub const SAMPLE_RATE: usize = 16_000;
 /// Samples per level frame for the HUD (20 ms).
 pub const RMS_FRAME_SAMPLES: usize = SAMPLE_RATE / 50;
+/// Audio chunk size pushed to the streaming engine (80 ms).
+pub const STREAM_CHUNK_SAMPLES: usize = SAMPLE_RATE * 80 / 1000;
+
+pub type ChunkSink = Box<dyn FnMut(Vec<f32>) + Send>;
+
+/// Splits s16le PCM into mono `f32` chunks and hands them to the streaming engine.
+struct StreamChunker {
+    sink: Option<ChunkSink>,
+    pending_low: Option<u8>,
+    samples: Vec<f32>,
+}
+
+impl StreamChunker {
+    fn new(sink: Option<ChunkSink>) -> Self {
+        Self {
+            sink,
+            pending_low: None,
+            samples: Vec::with_capacity(STREAM_CHUNK_SAMPLES),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.sink.is_none() {
+            return;
+        }
+        for &byte in bytes {
+            let Some(low) = self.pending_low.take() else {
+                self.pending_low = Some(byte);
+                continue;
+            };
+            let sample = i16::from_le_bytes([low, byte]) as f32 / 32768.0;
+            self.samples.push(sample);
+            if self.samples.len() == STREAM_CHUNK_SAMPLES {
+                self.emit();
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.samples.is_empty() {
+            self.emit();
+        }
+    }
+
+    fn emit(&mut self) {
+        if let Some(sink) = self.sink.as_mut() {
+            let samples =
+                std::mem::replace(&mut self.samples, Vec::with_capacity(STREAM_CHUNK_SAMPLES));
+            sink(samples);
+        }
+    }
+}
 
 /// Converts s16le PCM into per-frame RMS and sends it to the HUD (amplitude only).
 struct LevelMeter {
@@ -60,7 +112,11 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(device: &str, level_tx: Option<Sender<f32>>) -> Result<Self, String> {
+    pub fn start(
+        device: &str,
+        level_tx: Option<Sender<f32>>,
+        chunk_sink: Option<ChunkSink>,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new("pw-record");
         cmd.args([
             "--raw",
@@ -82,22 +138,31 @@ impl Recorder {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("could not run pw-record: {e}"))?;
-        let mut stdout = child.stdout.take().ok_or("pw-record did not open standard output")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or("pw-record did not open standard output")?;
         let reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
+            let streaming = chunk_sink.is_some();
+            let mut chunker = StreamChunker::new(chunk_sink);
             let mut chunk = [0u8; 8192];
             let mut meter = LevelMeter::new(level_tx);
             loop {
                 match stdout.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        buf.extend_from_slice(&chunk[..n]);
+                        if !streaming {
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
                         meter.push(&chunk[..n]);
+                        chunker.push(&chunk[..n]);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
+            chunker.flush();
             buf
         });
         Ok(Self {
@@ -116,6 +181,7 @@ impl Recorder {
     }
 
     /// Stops the recording and returns the samples as mono `f32` at 16 kHz.
+    /// In streaming mode the samples were already handed to the sink, so it returns empty.
     pub fn stop(mut self) -> Vec<f32> {
         let bytes = self.shutdown();
         pcm_s16le_to_f32(&bytes)
@@ -219,6 +285,31 @@ mod tests {
     fn speech_gate_accepts_voice() {
         assert!(has_speech(&constant_frames(10, 0.1)));
         assert!(has_speech(&constant_frames(40, 0.05)));
+    }
+
+    #[test]
+    fn stream_chunker_splits_frames_and_flushes_tail() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let mut chunker = StreamChunker::new(Some(Box::new(move |samples| {
+            let _ = tx.send(samples);
+        })));
+        let mut pcm = Vec::new();
+        for i in 0..(STREAM_CHUNK_SAMPLES + 100) {
+            let sample: i16 = if i % 2 == 0 { 16_384 } else { -16_384 };
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        // Split at odd byte boundaries to test carry-over.
+        chunker.push(&pcm[..7]);
+        chunker.push(&pcm[7..STREAM_CHUNK_SAMPLES * 2]);
+        chunker.push(&pcm[STREAM_CHUNK_SAMPLES * 2..]);
+        chunker.flush();
+        let chunks: Vec<Vec<f32>> = rx.try_iter().collect();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), STREAM_CHUNK_SAMPLES);
+        assert_eq!(chunks[1].len(), 100);
+        assert!((chunks[0][0] - 0.5).abs() < 1e-6);
+        assert!((chunks[1][0].abs() - 0.5).abs() < 1e-3);
     }
 
     #[test]

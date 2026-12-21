@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 pub const APP: &str = "palique";
 pub const MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+pub const STREAMING_MODEL_BASE_URL: &str =
+    "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/main";
 
 /// Delivery target of a transcription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +176,7 @@ where
     })
 }
 
-/// Inference device for Whisper.
+/// Inference device for Whisper and the streaming backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelDevice {
@@ -183,17 +185,77 @@ pub enum ModelDevice {
     Cpu,
 }
 
+/// Transcription backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineBackend {
+    Whisper,
+    Nemotron,
+}
+
+fn deserialize_engine_backend<'de, D>(deserializer: D) -> Result<EngineBackend, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "whisper" => Ok(EngineBackend::Whisper),
+        "nemotron" => Ok(EngineBackend::Nemotron),
+        _ => Err(serde::de::Error::custom(format!(
+            "invalid engine.backend {raw:?}; use \"whisper\" or \"nemotron\""
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Language for Whisper ("es", "en", ...) or "auto" to detect it.
+    /// Language for transcription ("es", "en", ...) or "auto" to detect it.
     pub language: String,
     /// Append a trailing space to the delivered transcription.
     pub trailing_space: bool,
     pub audio: AudioConfig,
     pub model: ModelConfig,
+    pub engine: EngineConfig,
+    pub streaming: StreamingConfig,
     pub delivery: DeliveryConfig,
     pub hud: HudConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct EngineConfig {
+    #[serde(deserialize_with = "deserialize_engine_backend")]
+    pub backend: EngineBackend,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct StreamingConfig {
+    /// GGUF file for the streaming model (downloaded to the models folder).
+    pub model: String,
+    /// Streaming latency in ms: 80, 160, 320, 560, or 1120.
+    pub chunk_ms: u32,
+    /// Trailing silence in ms that finalizes an utterance.
+    pub endpoint_ms: u32,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            backend: EngineBackend::Whisper,
+        }
+    }
+}
+
+impl Default for StreamingConfig {
+    fn default() -> Self {
+        Self {
+            model: "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf".into(),
+            chunk_ms: 320,
+            endpoint_ms: 800,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -231,6 +293,8 @@ impl Default for Config {
             trailing_space: false,
             audio: AudioConfig::default(),
             model: ModelConfig::default(),
+            engine: EngineConfig::default(),
+            streaming: StreamingConfig::default(),
             delivery: DeliveryConfig::default(),
             hud: HudConfig::default(),
         }
@@ -293,24 +357,39 @@ impl Config {
         {
             return Err(format!("invalid model.name: {:?}", self.model.name));
         }
+        let streaming_name = self.streaming.model.trim();
+        if streaming_name.is_empty()
+            || streaming_name.contains('/')
+            || streaming_name.contains('\\')
+            || streaming_name.contains("..")
+            || streaming_name.contains('\0')
+        {
+            return Err(format!(
+                "invalid streaming.model: {:?}",
+                self.streaming.model
+            ));
+        }
+        if !matches!(self.streaming.chunk_ms, 80 | 160 | 320 | 560 | 1120) {
+            return Err(format!(
+                "streaming.chunk_ms must be 80, 160, 320, 560, or 1120: {}",
+                self.streaming.chunk_ms
+            ));
+        }
+        if !(200..=5000).contains(&self.streaming.endpoint_ms) {
+            return Err(format!(
+                "streaming.endpoint_ms out of range (200–5000): {}",
+                self.streaming.endpoint_ms
+            ));
+        }
         let hud = &self.hud;
         if !(120..=3840).contains(&hud.width) {
-            return Err(format!(
-                "hud.width out of range (120–3840): {}",
-                hud.width
-            ));
+            return Err(format!("hud.width out of range (120–3840): {}", hud.width));
         }
         if !(24..=512).contains(&hud.height) {
-            return Err(format!(
-                "hud.height out of range (24–512): {}",
-                hud.height
-            ));
+            return Err(format!("hud.height out of range (24–512): {}", hud.height));
         }
         if hud.margin > 1000 {
-            return Err(format!(
-                "hud.margin out of range (0–1000): {}",
-                hud.margin
-            ));
+            return Err(format!("hud.margin out of range (0–1000): {}", hud.margin));
         }
         if !(8..=128).contains(&hud.bars) {
             return Err(format!("hud.bars out of range (8–128): {}", hud.bars));
@@ -345,6 +424,57 @@ impl Config {
             Some(lang)
         }
     }
+
+    /// Language prompt as passed to the streaming model (`None` = auto-detect).
+    pub fn streaming_language_opt(&self) -> Option<String> {
+        let lang = self.language.trim();
+        if lang.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        if lang.contains('-') {
+            return Some(lang.to_string());
+        }
+        let locale = match lang.to_ascii_lowercase().as_str() {
+            "es" => "es-ES",
+            "en" => "en-US",
+            "fr" => "fr-FR",
+            "de" => "de-DE",
+            "it" => "it-IT",
+            "pt" => "pt-BR",
+            "nl" => "nl-NL",
+            "ru" => "ru-RU",
+            "ar" => "ar-AR",
+            "hi" => "hi-IN",
+            "ja" => "ja-JP",
+            "ko" => "ko-KR",
+            "vi" => "vi-VN",
+            "uk" => "uk-UA",
+            "tr" => "tr-TR",
+            "pl" => "pl-PL",
+            "sv" => "sv-SE",
+            "cs" => "cs-CZ",
+            "nb" | "no" => "nb-NO",
+            "da" => "da-DK",
+            "bg" => "bg-BG",
+            "fi" => "fi-FI",
+            "hr" => "hr-HR",
+            "sk" => "sk-SK",
+            "zh" => "zh-CN",
+            "hu" => "hu-HU",
+            "ro" => "ro-RO",
+            "et" => "et-EE",
+            "el" => "el-GR",
+            "lt" => "lt-LT",
+            "lv" => "lv-LV",
+            "mt" => "mt-MT",
+            "sl" => "sl-SI",
+            "he" => "he-IL",
+            "th" => "th-TH",
+            "nn" => "nn-NO",
+            _ => return Some(lang.to_string()),
+        };
+        Some(locale.to_string())
+    }
 }
 
 /// Commented template written on first installation.
@@ -371,6 +501,18 @@ name = "large-v3-turbo-q5_0"
 idle_unload_secs = 120
 # Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
 device = "auto"
+
+[engine]
+# Transcription backend: "whisper" (record, then transcribe) or "nemotron" (streaming).
+backend = "whisper"
+
+[streaming]
+# Nemotron 3.5 ASR Streaming model (GGUF from Hugging Face).
+model = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+# Streaming latency in ms: 80, 160, 320, 560, or 1120.
+chunk_ms = 320
+# Trailing silence in ms that finalizes an utterance while streaming.
+endpoint_ms = 800
 
 [delivery]
 # Target of `palique toggle` with no options and of the left click in the tray:
@@ -436,6 +578,22 @@ pub fn model_path(name: &str) -> PathBuf {
 
 pub fn model_url(name: &str) -> String {
     format!("{MODEL_BASE_URL}/ggml-{}.bin", name.trim())
+}
+
+pub fn streaming_model_path(name: &str) -> PathBuf {
+    models_dir().join(name.trim())
+}
+
+pub fn streaming_model_url(name: &str) -> String {
+    format!("{STREAMING_MODEL_BASE_URL}/{}", name.trim())
+}
+
+/// User-space directory with the NeMo-Speech.cpp runtime (`bin/`, `lib/`).
+pub fn nemo_sdk_dir() -> PathBuf {
+    match std::env::var_os("PALIQUE_NEMO_SDK") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => data_dir().join("nemo-speech"),
+    }
 }
 
 /// User runtime directory (`$XDG_RUNTIME_DIR/palique`).
@@ -509,6 +667,13 @@ mod tests {
         assert_eq!(cfg.model.name, "large-v3-turbo-q5_0");
         assert_eq!(cfg.model.idle_unload_secs, 120);
         assert_eq!(cfg.model.device, ModelDevice::Auto);
+        assert_eq!(cfg.engine.backend, EngineBackend::Whisper);
+        assert_eq!(
+            cfg.streaming.model,
+            "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+        );
+        assert_eq!(cfg.streaming.chunk_ms, 320);
+        assert_eq!(cfg.streaming.endpoint_ms, 800);
         assert_eq!(cfg.delivery.default_target, Target::Cursor);
         assert!(cfg.hud.enabled);
         assert_eq!(cfg.hud.width, 320);
@@ -591,6 +756,38 @@ mod tests {
         assert_eq!(cfg.language_opt(), Some("es"));
         cfg.language = "auto".into();
         assert_eq!(cfg.language_opt(), None);
+    }
+
+    #[test]
+    fn streaming_language_maps_to_locale() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.streaming_language_opt().as_deref(), Some("es-ES"));
+        cfg.language = "en".into();
+        assert_eq!(cfg.streaming_language_opt().as_deref(), Some("en-US"));
+        cfg.language = "es-MX".into();
+        assert_eq!(cfg.streaming_language_opt().as_deref(), Some("es-MX"));
+        cfg.language = "auto".into();
+        assert_eq!(cfg.streaming_language_opt(), None);
+    }
+
+    #[test]
+    fn validates_engine_and_streaming_settings() {
+        let mut cfg = Config::default();
+        cfg.engine.backend = EngineBackend::Nemotron;
+        assert!(cfg.validate().is_ok());
+        assert!(toml::from_str::<Config>("[engine]\nbackend = \"other\"\n").is_err());
+        for chunk in [80, 160, 320, 560, 1120] {
+            cfg.streaming.chunk_ms = chunk;
+            assert!(cfg.validate().is_ok());
+        }
+        cfg.streaming.chunk_ms = 240;
+        assert!(cfg.validate().is_err());
+        cfg.streaming.chunk_ms = 320;
+        cfg.streaming.endpoint_ms = 100;
+        assert!(cfg.validate().is_err());
+        cfg.streaming.endpoint_ms = 800;
+        cfg.streaming.model = "../evil.gguf".into();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

@@ -2,15 +2,26 @@
 
 Local, offline voice dictation for Linux (Wayland/niri): speak into the
 microphone, Whisper transcribes with local models on GPU or CPU, and the text is
-inserted at the cursor position or copied to the clipboard. A tray icon shows the
-state (idle, recording, transcribing, ready, or error).
+inserted at the cursor position or copied to the clipboard. An optional
+streaming backend (Nemotron 3.5 over NeMo-Speech.cpp) types stable fragments at
+the cursor while you speak. A tray icon shows the state (idle, recording,
+transcribing, ready, or error).
 
 ## Features
 
-- **Offline**: Whisper (whisper.cpp) statically linked into the binary; the
-  model is downloaded once and everything else works without a network.
-- **Lightweight**: a single executable (~55 MB with CUDA for one architecture;
-  ~4 MB in CPU-only builds), no Python, no GTK, and no heavy daemons.
+- **Offline**: Whisper (whisper.cpp) statically linked into the binary, plus an
+  optional streaming backend based on Nemotron 3.5 ASR Streaming; models are
+  downloaded once and everything else works without a network.
+- **Streaming mode (optional)**: `engine.backend = "nemotron"` uses the
+  cache-aware Nemotron 3.5 model through the NeMo-Speech.cpp C API. Words are
+  committed with LocalAgreement-2 as they stabilize (never retracted), utterance
+  endings are finalized on silence (`streaming.endpoint_ms`), and the pending
+  text is shown in the HUD while streaming. The runtime is loaded dynamically
+  from user space, so no Python or system packages are needed.
+- **Lightweight**: a single executable for Whisper (~55 MB with CUDA for one
+  architecture; ~4 MB in CPU-only builds), no Python, no GTK, and no heavy
+  daemons. The streaming backend loads the NeMo-Speech.cpp runtime (installed in
+  user space by `install.sh`) only when needed.
   The model is loaded on the first dictation and released from GPU/RAM after
   `idle_unload_secs` seconds of inactivity (0 VRAM at rest).
 - **No `sudo`**: installation, configuration, model, and runtime live in user
@@ -49,7 +60,12 @@ state (idle, recording, transcribing, ready, or error).
 2. Copies the binary to `~/.local/bin/palique`.
 3. Creates `~/.config/palique/config.toml` if it does not exist (never
    overwrites an existing one) and the folder `~/.local/share/palique/models/`.
-4. Adds shortcuts and autostart to the niri configuration
+4. Installs the NeMo-Speech.cpp runtime in
+   `~/.local/share/palique/nemo-speech/` (prebuilt CUDA archive when an NVIDIA
+   GPU is detected and CUDA is enabled, otherwise CPU) and downloads the
+   Nemotron 3.5 streaming model (~742 MB) into the models folder. Both are
+   skipped with `PALIQUE_STREAMING=0`.
+5. Adds shortcuts and autostart to the niri configuration
    (`~/.config/niri/cfg/keybinds.kdl` and `autostart.kdl`) idempotently, with a
    `.bak` backup and validation via `niri validate` (restores on failure).
 
@@ -62,8 +78,12 @@ If you do not want it to touch the niri configuration (or want to review it firs
 Other options:
 
 - `PALIQUE_CUDA=0 ./install.sh` — build for CPU only (~4 MB binary, no CUDA
-  dependencies).
+  dependencies; installs the CPU NeMo-Speech.cpp archive).
 - `CMAKE_CUDA_ARCHITECTURES=86 ./install.sh` — set the CUDA architectures.
+- `PALIQUE_STREAMING=0 ./install.sh` — do not download the NeMo-Speech.cpp
+  runtime or the streaming model (Whisper-only installation).
+- `PALIQUE_NEMO_VERSION=0.3.1 ./install.sh` — pin the NeMo-Speech.cpp release
+  (default: `0.3.1`).
 
 After applying the niri integration, restart the session (or run
 `palique service start`) to get the tray icon.
@@ -97,6 +117,12 @@ palique setup            # create the default config (if missing) and download t
 
 You can use another model by changing `model.name` in the config (for example
 `small-q5_1` or `medium-q5_0`; the file is `ggml-<name>.bin` from the same repo).
+
+The streaming backend uses `nvidia/nemotron-3.5-asr-streaming-0.6b` Q8_0
+(`nemotron-3.5-asr-streaming-0.6b.q8_0.gguf`, ~742 MB), downloaded to the same
+models folder by `install.sh` or with `palique model download` when
+`engine.backend = "nemotron"`. `palique model download` and `palique setup`
+download the model of the configured backend.
 
 ## Usage
 
@@ -141,6 +167,17 @@ and writes its log to `$XDG_RUNTIME_DIR/palique/service.log`.
 - Pressing toggle while transcribing is ignored.
 - The delivered text is Whisper's output trimmed; optionally a trailing space is
   added with `trailing_space = true`.
+- **Streaming backend** (`[engine] backend = "nemotron"`): while recording, the
+  HUD shows the pending (not yet typed) text above the waveform. Word prefixes
+  shared by two consecutive partial hypotheses are committed immediately;
+  `is_final` results after `streaming.endpoint_ms` of silence commit the rest of
+  each utterance, and stopping the dictation flushes the tail before delivery.
+  With target `cursor`, committed fragments are typed as they stabilize and are
+  never retracted (no Backspace); if cursor insertion fails mid-stream, capture
+  stops and the full accumulated transcription is copied to the clipboard with
+  a notification. With target `clipboard`, the transcription is copied once at
+  the end. If the model is missing, it is downloaded on the first streaming
+  dictation.
 
 ## Configuration
 
@@ -172,6 +209,18 @@ idle_unload_secs = 120
 # Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
 device = "auto"
 
+[engine]
+# Transcription backend: "whisper" (record, then transcribe) or "nemotron" (streaming).
+backend = "whisper"
+
+[streaming]
+# Nemotron 3.5 ASR Streaming model (GGUF from Hugging Face).
+model = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+# Streaming latency in ms: 80, 160, 320, 560, or 1120.
+chunk_ms = 320
+# Trailing silence in ms that finalizes an utterance while streaming.
+endpoint_ms = 800
+
 [delivery]
 # Target of `palique toggle` with no options and of the left click in the tray:
 # "cursor" or "clipboard".
@@ -202,16 +251,29 @@ To choose a microphone, look at the available sources with `pactl list short sou
 and put its name (for example `alsa_input.pci-0000_00_1f.3.analog-stereo`) in
 `audio.device`.
 
+To enable real-time streaming, set `[engine] backend = "nemotron"` and restart
+the service. `streaming.chunk_ms` accepts 80, 160, 320, 560, or 1120 (lower is
+more responsive, higher is slightly more accurate); `streaming.endpoint_ms`
+controls how much trailing silence finalizes an utterance. The configured
+`language` is mapped to a locale prompt for Nemotron (for example `es` →
+`es-ES`, `en` → `en-US`; `auto` enables automatic language detection).
+
 ## Architecture
 
 - `src/controller.rs`: dictation state machine and event dispatch
-  (IPC, tray, timers, engine results).
+  (IPC, tray, timers, engine results, streaming fragments and fallback).
 - `src/engine.rs`: dedicated Whisper engine thread; lazy model loading,
   inference, and release after inactivity.
+- `src/streaming.rs`: Nemotron streaming engine thread; lazy model loading,
+  chunk processing, endpointing, and release after inactivity.
+- `src/nemo.rs`: minimal FFI to the NeMo-Speech.cpp C ABI, loaded dynamically
+  from `~/.local/share/palique/nemo-speech/` (or `PALIQUE_NEMO_SDK`).
+- `src/agreement.rs`: LocalAgreement-2 word prefix commits and final flush.
 - `src/audio.rs`: in-memory capture with `pw-record --raw` (16 kHz mono s16),
-  energy gate, and optional beeps.
+  energy gate, 80 ms streaming chunks, and optional beeps.
 - `src/hud.rs`: Wayland overlay `wlr-layer-shell` with software-drawn SHM
-  buffers; amplitude history with smoothing and automatic gain.
+  buffers; amplitude history with smoothing and automatic gain, plus a bottom
+  strip with the pending streaming text (8x8 bitmap font).
 - `src/inject.rs`: Wayland client for the `zwp_virtual_keyboard_v1` protocol;
   generates an ephemeral XKB keymap per batch of characters and types.
 - `src/clipboard.rs`: delivery via `wl-copy`.
@@ -237,7 +299,13 @@ python3 tools/gen_icons.py              # regenerate icons and beeps in assets/
 - For tests without HUD: `PALIQUE_NO_HUD=1 palique service run`.
 - `PALIQUE_NO_TRAY` and `PALIQUE_NO_HUD` are for development only; in normal
   use the tray is provided by noctalia (or any StatusNotifierItem host).
+- The streaming backend needs the NeMo-Speech.cpp runtime installed by
+  `install.sh` (or point `PALIQUE_NEMO_SDK` at a local install). The binary
+  loads it with `dlopen`; `cargo test` and Whisper builds do not need it.
 - After editing the config, restart the service with `palique service restart`.
+- Streaming backend checks can use a temporary config/data/runtime tree with
+  `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR`, `PALIQUE_NO_TRAY=1`,
+  `PALIQUE_NO_HUD=1`, and fake `pw-record`/`wl-copy` scripts in `PATH`.
 
 ## Uninstallation
 
@@ -245,6 +313,8 @@ python3 tools/gen_icons.py              # regenerate icons and beeps in assets/
 rm -f ~/.local/bin/palique
 rm -rf ~/.config/palique ~/.local/share/palique
 ```
+
+This also removes the NeMo-Speech.cpp runtime and the downloaded models.
 
 And remove the blocks between `// >>> palique` and `// <<< palique` from
 `~/.config/niri/cfg/keybinds.kdl` and `autostart.kdl` (or restore the `.bak` files).

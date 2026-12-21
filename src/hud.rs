@@ -23,6 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use font8x8::{BASIC_FONTS, LATIN_FONTS, UnicodeFonts};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
@@ -68,13 +69,18 @@ impl Drop for Hud {
 }
 
 /// Starts the HUD on its own thread. Wayland errors are only logged.
-pub fn spawn(cfg: HudConfig, levels: Receiver<f32>) -> Option<Hud> {
+/// `preview` optionally carries the pending streaming text (empty clears it).
+pub fn spawn(
+    cfg: HudConfig,
+    levels: Receiver<f32>,
+    preview: Option<Receiver<String>>,
+) -> Option<Hud> {
     if !enabled(&cfg) {
         return None;
     }
     let (stop_tx, stop_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
-        if let Err(e) = run(&cfg, levels, stop_rx) {
+        if let Err(e) = run(&cfg, levels, preview, stop_rx) {
             eprintln!("palique: warning: could not show the HUD: {e}");
         }
     });
@@ -330,7 +336,12 @@ fn anchor_and_margins(position: HudPosition, margin: u32) -> (Anchor, i32, i32, 
     }
 }
 
-fn run(cfg: &HudConfig, levels: Receiver<f32>, stop: Receiver<()>) -> Result<(), String> {
+fn run(
+    cfg: &HudConfig,
+    levels: Receiver<f32>,
+    preview: Option<Receiver<String>>,
+    stop: Receiver<()>,
+) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland connection: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)
         .map_err(|e| format!("could not initialize Wayland: {e}"))?;
@@ -476,6 +487,7 @@ fn run(cfg: &HudConfig, levels: Receiver<f32>, stop: Receiver<()>) -> Result<(),
     let mut next_tick = Instant::now();
     let mut pending_rms = 0.0f32;
     let mut has_pending = false;
+    let mut preview_text = String::new();
 
     loop {
         match stop.try_recv() {
@@ -495,6 +507,11 @@ fn run(cfg: &HudConfig, levels: Receiver<f32>, stop: Receiver<()>) -> Result<(),
             }
             has_pending = true;
         }
+        if let Some(preview) = &preview {
+            while let Ok(text) = preview.try_recv() {
+                preview_text = text;
+            }
+        }
 
         let now = Instant::now();
         if now >= next_tick {
@@ -504,7 +521,7 @@ fn run(cfg: &HudConfig, levels: Receiver<f32>, stop: Receiver<()>) -> Result<(),
             waveform.tick(rms);
             let levels = waveform.levels();
             for surface in &mut state.surfaces {
-                draw_surface(surface, cfg, bar_rgb, bg_rgb, levels);
+                draw_surface(surface, cfg, bar_rgb, bg_rgb, levels, &preview_text);
             }
             next_tick = now + FRAME_INTERVAL;
         }
@@ -536,6 +553,7 @@ fn draw_surface(
     bar_rgb: [u8; 3],
     bg_rgb: [u8; 3],
     levels: &[f32],
+    pending_text: &str,
 ) {
     if !surface.configured || surface.closed {
         return;
@@ -561,6 +579,7 @@ fn draw_surface(
             bg_rgb,
             cfg.background_opacity,
             levels,
+            pending_text,
         );
     }
     surface.buffers[slot].busy = true;
@@ -596,8 +615,10 @@ fn render_frame(
     bg_rgb: [u8; 3],
     bg_opacity: f32,
     levels: &[f32],
+    pending_text: &str,
 ) {
-    let scale = scale.max(1) as f32;
+    let scale_i = scale.max(1) as usize;
+    let scale = scale_i as f32;
     let pw = (logical_w as f32 * scale).round() as usize;
     let ph = (logical_h as f32 * scale).round() as usize;
     let len = pw * ph * 4;
@@ -631,68 +652,162 @@ fn render_frame(
         }
     }
 
-    if levels.is_empty() {
-        return;
-    }
-    let w = logical_w as f32;
-    let h = logical_h as f32;
-    let pad_x = (w * 0.05).clamp(8.0, 40.0);
-    let max_bar_h = (h * 0.62).clamp(1.0, h);
-    let min_bar_h = 4.0_f32.min(max_bar_h);
-    let avail_w = (w - 2.0 * pad_x).max(1.0);
-    let mut n = levels.len() as f32;
-    let mut gap = 2.0_f32;
-    if (n - 1.0) * gap + n > avail_w {
-        gap = 1.0;
-        let max_n = ((avail_w + gap) / (1.0 + gap)).floor().max(1.0);
-        n = n.min(max_n);
-    }
-    let shown_count = (n.floor() as usize).max(1).min(levels.len());
-    let n = shown_count as f32;
-    let bar_w = ((avail_w - gap * (n - 1.0)) / n).max(0.5);
-    let total_w = n * bar_w + (n - 1.0) * gap;
-    let start_x = pad_x + (avail_w - total_w) * 0.5;
-    let shown = &levels[levels.len() - shown_count..];
-    let bar_r = bar_rgb[0] as f32 / 255.0;
-    let bar_g = bar_rgb[1] as f32 / 255.0;
-    let bar_b = bar_rgb[2] as f32 / 255.0;
+    let pending = pending_text.trim();
+    let show_text = !pending.is_empty();
+    // Reserve the bottom strip for the pending text while streaming.
+    let font_logical_px = if logical_h >= 48 { 2usize } else { 1usize };
+    let glyph_px = font_logical_px * scale_i;
+    let text_pad_bottom_logical = (logical_h as f32 * 0.08).clamp(2.0, 8.0);
+    let text_reserved = if show_text {
+        8 * glyph_px + ((text_pad_bottom_logical + 3.0) * scale).round() as usize
+    } else {
+        0
+    };
+    let wave_ph = ph.saturating_sub(text_reserved).max(1);
+    let wave_logical_h = wave_ph as f32 / scale;
 
-    for (j, &level) in shown.iter().enumerate() {
-        let level = level.clamp(0.0, 1.0);
-        let bar_h = min_bar_h + level * (max_bar_h - min_bar_h);
-        let x0 = (start_x + j as f32 * (bar_w + gap)) * scale;
-        let x1 = x0 + bar_w * scale;
-        let y_center = ph as f32 * 0.5;
-        let half_h = bar_h * scale * 0.5;
-        let y0 = y_center - half_h;
-        let y1 = y_center + half_h;
-        let radius = ((x1 - x0) * 0.5).min(half_h).max(0.0);
-        let xs = (x0.floor().max(0.0) as usize).min(pw);
-        let xe = (x1.ceil().max(0.0) as usize).min(pw);
-        let ys = (y0.floor().max(0.0) as usize).min(ph);
-        let ye = (y1.ceil().max(0.0) as usize).min(ph);
-        for y in ys..ye {
-            let py = y as f32 + 0.5;
-            for x in xs..xe {
-                let px = x as f32 + 0.5;
-                let cov = rounded_rect_coverage(px, py, x0, y0, x1, y1, radius);
-                if cov <= 0.0 {
+    if !levels.is_empty() && wave_ph > 0 {
+        let w = logical_w as f32;
+        let pad_x = (w * 0.05).clamp(8.0, 40.0);
+        let max_bar_h = (wave_logical_h * 0.62).clamp(1.0, wave_logical_h);
+        let min_bar_h = 4.0_f32.min(max_bar_h);
+        let avail_w = (w - 2.0 * pad_x).max(1.0);
+        let mut n = levels.len() as f32;
+        let mut gap = 2.0_f32;
+        if (n - 1.0) * gap + n > avail_w {
+            gap = 1.0;
+            let max_n = ((avail_w + gap) / (1.0 + gap)).floor().max(1.0);
+            n = n.min(max_n);
+        }
+        let shown_count = (n.floor() as usize).max(1).min(levels.len());
+        let n = shown_count as f32;
+        let bar_w = ((avail_w - gap * (n - 1.0)) / n).max(0.5);
+        let total_w = n * bar_w + (n - 1.0) * gap;
+        let start_x = pad_x + (avail_w - total_w) * 0.5;
+        let shown = &levels[levels.len() - shown_count..];
+        let bar_r = bar_rgb[0] as f32 / 255.0;
+        let bar_g = bar_rgb[1] as f32 / 255.0;
+        let bar_b = bar_rgb[2] as f32 / 255.0;
+
+        for (j, &level) in shown.iter().enumerate() {
+            let level = level.clamp(0.0, 1.0);
+            let bar_h = min_bar_h + level * (max_bar_h - min_bar_h);
+            let x0 = (start_x + j as f32 * (bar_w + gap)) * scale;
+            let x1 = x0 + bar_w * scale;
+            let y_center = wave_ph as f32 * 0.5;
+            let half_h = bar_h * scale * 0.5;
+            let y0 = y_center - half_h;
+            let y1 = y_center + half_h;
+            let radius = ((x1 - x0) * 0.5).min(half_h).max(0.0);
+            let xs = (x0.floor().max(0.0) as usize).min(pw);
+            let xe = (x1.ceil().max(0.0) as usize).min(pw);
+            let ys = (y0.floor().max(0.0) as usize).min(wave_ph);
+            let ye = (y1.ceil().max(0.0) as usize).min(wave_ph);
+            for y in ys..ye {
+                let py = y as f32 + 0.5;
+                for x in xs..xe {
+                    let px = x as f32 + 0.5;
+                    let cov = rounded_rect_coverage(px, py, x0, y0, x1, y1, radius);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let idx = (y * pw + x) * 4;
+                    let dst_b = out[idx] as f32 / 255.0;
+                    let dst_g = out[idx + 1] as f32 / 255.0;
+                    let dst_r = out[idx + 2] as f32 / 255.0;
+                    let dst_a = out[idx + 3] as f32 / 255.0;
+                    let inv = 1.0 - cov;
+                    let nb = bar_b * cov + dst_b * inv;
+                    let ng = bar_g * cov + dst_g * inv;
+                    let nr = bar_r * cov + dst_r * inv;
+                    let na = cov + dst_a * inv;
+                    out[idx] = (nb * 255.0).round().clamp(0.0, 255.0) as u8;
+                    out[idx + 1] = (ng * 255.0).round().clamp(0.0, 255.0) as u8;
+                    out[idx + 2] = (nr * 255.0).round().clamp(0.0, 255.0) as u8;
+                    out[idx + 3] = (na * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    if show_text && wave_ph < ph {
+        draw_pending_text(
+            out,
+            pw,
+            ph,
+            scale,
+            pending,
+            glyph_px,
+            text_pad_bottom_logical,
+        );
+    }
+}
+
+/// Draws `text` centered in the bottom strip using the 8x8 bitmap font.
+/// Long text is truncated at the start ("...tail") so the newest words stay visible.
+fn draw_pending_text(
+    out: &mut [u8],
+    pw: usize,
+    ph: usize,
+    scale: f32,
+    text: &str,
+    glyph_px: usize,
+    pad_bottom_logical: f32,
+) {
+    let glyph_w = 8 * glyph_px;
+    let glyph_h = 8 * glyph_px;
+    let pad_x = (pw as f32 / scale * 0.05).clamp(8.0, 40.0) * scale;
+    let pad_x = pad_x.min(pw as f32 * 0.5);
+    let avail_w = pw.saturating_sub(2 * pad_x as usize).max(glyph_w);
+    let max_cols = (avail_w / glyph_w).max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let display: Vec<char> = if chars.len() > max_cols {
+        let tail = max_cols.saturating_sub(3);
+        let mut v = Vec::with_capacity(max_cols);
+        if tail > 0 {
+            v.extend(std::iter::repeat_n('.', 3));
+            v.extend_from_slice(&chars[chars.len() - tail..]);
+        } else {
+            v.extend_from_slice(&chars[chars.len() - max_cols..]);
+        }
+        v
+    } else {
+        chars
+    };
+    let text_w = display.len() * glyph_w;
+    let x_start = pw.saturating_sub(text_w) / 2;
+    let bottom_pad = (pad_bottom_logical * scale).round() as usize;
+    let y_start = ph.saturating_sub(glyph_h + bottom_pad);
+    for (ci, ch) in display.iter().enumerate() {
+        let glyph = LATIN_FONTS
+            .get(*ch)
+            .or_else(|| BASIC_FONTS.get(*ch))
+            .or_else(|| BASIC_FONTS.get('?'));
+        let Some(rows) = glyph else { continue };
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..8 {
+                if (bits >> col) & 1 == 0 {
                     continue;
                 }
-                let idx = (y * pw + x) * 4;
-                let dst_b = out[idx] as f32 / 255.0;
-                let dst_g = out[idx + 1] as f32 / 255.0;
-                let dst_r = out[idx + 2] as f32 / 255.0;
-                let dst_a = out[idx + 3] as f32 / 255.0;
-                let inv = 1.0 - cov;
-                let nb = bar_b * cov + dst_b * inv;
-                let ng = bar_g * cov + dst_g * inv;
-                let nr = bar_r * cov + dst_r * inv;
-                let na = cov + dst_a * inv;
-                out[idx] = (nb * 255.0).round().clamp(0.0, 255.0) as u8;
-                out[idx + 1] = (ng * 255.0).round().clamp(0.0, 255.0) as u8;
-                out[idx + 2] = (nr * 255.0).round().clamp(0.0, 255.0) as u8;
-                out[idx + 3] = (na * 255.0).round().clamp(0.0, 255.0) as u8;
+                let x0 = x_start + ci * glyph_w + col * glyph_px;
+                let y0 = y_start + row * glyph_px;
+                for dy in 0..glyph_px {
+                    let y = y0 + dy;
+                    if y >= ph {
+                        continue;
+                    }
+                    for dx in 0..glyph_px {
+                        let x = x0 + dx;
+                        if x >= pw {
+                            continue;
+                        }
+                        let idx = (y * pw + x) * 4;
+                        out[idx] = 255;
+                        out[idx + 1] = 255;
+                        out[idx + 2] = 255;
+                        out[idx + 3] = 255;
+                    }
+                }
             }
         }
     }
@@ -768,6 +883,7 @@ mod tests {
             [0x00, 0x00, 0x00],
             0.7,
             &[0.0; 36],
+            "",
         );
         // Corner outside the rounded pill: transparent.
         assert_eq!(buf[3], 0);
@@ -791,6 +907,7 @@ mod tests {
             [0x00, 0x00, 0xFF],
             1.0,
             &[1.0; 8],
+            "",
         );
         assert!(buf.chunks_exact(4).any(|px| px == [0xFF, 0x00, 0x00, 0xFF]));
         assert!(buf.chunks_exact(4).any(|px| px == [0x00, 0xFF, 0x00, 0xFF]));
@@ -808,7 +925,48 @@ mod tests {
             [0x00, 0x00, 0x00],
             0.5,
             &[1.0; 128],
+            "",
         );
         assert!(buf.chunks_exact(4).any(|px| px == [0xFF, 0xFF, 0xFF, 0xFF]));
+    }
+
+    #[test]
+    fn renders_pending_text_in_bottom_strip() {
+        let mut buf = vec![0u8; 320 * 64 * 4];
+        render_frame(
+            &mut buf,
+            320,
+            64,
+            1,
+            [0xE5, 0x48, 0x4D],
+            [0x00, 0x00, 0x00],
+            0.7,
+            &[0.0; 36],
+            "hola mundo",
+        );
+        // White text pixels appear in the bottom strip (below the waveform area).
+        let white_in_bottom = (40..64).any(|y| {
+            buf[y * 320 * 4..(y + 1) * 320 * 4]
+                .chunks_exact(4)
+                .any(|px| px == [255, 255, 255, 255])
+        });
+        assert!(white_in_bottom);
+        // The waveform colors remain present at the top.
+        assert!(buf.chunks_exact(4).any(|px| px == [0x4D, 0x48, 0xE5, 0xFF]));
+
+        // Very long pending text is truncated without panicking.
+        let mut buf = vec![0u8; 120 * 24 * 4];
+        render_frame(
+            &mut buf,
+            120,
+            24,
+            1,
+            [0xFF, 0xFF, 0xFF],
+            [0x00, 0x00, 0x00],
+            0.5,
+            &[0.0; 8],
+            "una frase bastante larga que no cabe entera",
+        );
+        assert!(buf.chunks_exact(4).any(|px| px == [255, 255, 255, 255]));
     }
 }

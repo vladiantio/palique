@@ -10,10 +10,11 @@ use std::time::Duration;
 use ksni::blocking::Handle;
 
 use crate::audio::{self, Beep, Recorder};
-use crate::config::{self, Config, Target};
+use crate::config::{self, Config, EngineBackend, Target};
 use crate::engine::{self, EngineRequest};
 use crate::hud::{self, Hud};
 use crate::ipc::{self, IpcCmd};
+use crate::streaming::{self, StreamingRequest};
 use crate::tray::{self, PaliqueTray, TrayState};
 use crate::{clipboard, download, inject, notify};
 
@@ -34,6 +35,18 @@ pub enum Event {
         target: Target,
         result: Result<Option<String>, String>,
     },
+    StreamingPreview {
+        id: u64,
+        pending: String,
+    },
+    StreamingCommit {
+        id: u64,
+        text: String,
+    },
+    StreamingFinished {
+        id: u64,
+        result: Result<Option<String>, String>,
+    },
 }
 
 enum Phase {
@@ -44,9 +57,23 @@ enum Phase {
         rec: Recorder,
         hud: Option<Hud>,
     },
+    Streaming {
+        id: u64,
+        rec: Recorder,
+        hud: Option<Hud>,
+        preview_tx: Option<Sender<String>>,
+    },
     Transcribing {
         id: u64,
     },
+}
+
+struct StreamingSession {
+    id: u64,
+    target: Target,
+    text: String,
+    /// Reason cursor insertion failed mid-stream; when set, no more text is typed.
+    fallback: Option<String>,
 }
 
 struct Service {
@@ -60,6 +87,8 @@ struct Service {
     next_id: u64,
     ready_generation: u64,
     engine_tx: Sender<EngineRequest>,
+    streaming_tx: Sender<StreamingRequest>,
+    streaming: Option<StreamingSession>,
     socket_path: PathBuf,
 }
 
@@ -83,6 +112,7 @@ pub fn run_service() -> Result<(), String> {
     let tray = tray::spawn(tx.clone(), TrayState::Idle);
     ipc::spawn_server(listener, tx.clone());
     let (engine_tx, _engine_handle) = engine::spawn_engine(cfg.clone());
+    let (streaming_tx, _streaming_handle) = streaming::spawn_engine(cfg.clone(), tx.clone());
 
     let mut svc = Service {
         cfg,
@@ -95,10 +125,15 @@ pub fn run_service() -> Result<(), String> {
         next_id: 1,
         ready_generation: 0,
         engine_tx,
+        streaming_tx,
+        streaming: None,
         socket_path: sock,
     };
     svc.refresh_tray();
-    eprintln!("palique: service started (socket {})", svc.socket_path.display());
+    eprintln!(
+        "palique: service started (socket {})",
+        svc.socket_path.display()
+    );
 
     for event in rx {
         svc.handle_event(event);
@@ -109,7 +144,12 @@ pub fn run_service() -> Result<(), String> {
 impl Service {
     fn refresh_tray(&self) {
         if let Some(handle) = &self.tray {
-            tray::update(handle, self.tray_state, self.recording_target, self.last.is_some());
+            tray::update(
+                handle,
+                self.tray_state,
+                self.recording_target,
+                self.last.is_some(),
+            );
         }
     }
 
@@ -135,9 +175,10 @@ impl Service {
             }
             Event::Quit => self.shutdown(),
             Event::MaxDuration { id } => {
-                if let Phase::Recording { id: cur, .. } = &self.phase
-                    && *cur == id
-                {
+                if matches!(
+                    &self.phase,
+                    Phase::Recording { id: cur, .. } | Phase::Streaming { id: cur, .. } if *cur == id
+                ) {
                     eprintln!("palique: max duration reached; stopping recording");
                     self.stop_recording();
                 }
@@ -152,6 +193,15 @@ impl Service {
             }
             Event::Transcribed { id, target, result } => {
                 self.finish_transcription(id, target, result);
+            }
+            Event::StreamingPreview { id, pending } => {
+                self.handle_streaming_preview(id, pending);
+            }
+            Event::StreamingCommit { id, text } => {
+                self.handle_streaming_commit(id, text);
+            }
+            Event::StreamingFinished { id, result } => {
+                self.handle_streaming_finished(id, result);
             }
         }
     }
@@ -170,48 +220,12 @@ impl Service {
         match &self.phase {
             Phase::Idle => {
                 let target = requested.unwrap_or(self.cfg.delivery.default_target);
-                let id = self.next_id;
-                self.next_id += 1;
-                let (level_tx, level_rx) = if hud::enabled(&self.cfg.hud) {
-                    let (tx, rx) = mpsc::channel();
-                    (Some(tx), Some(rx))
-                } else {
-                    (None, None)
-                };
-                match Recorder::start(&self.cfg.audio.device, level_tx) {
-                    Ok(rec) => {
-                        let hud = level_rx.and_then(|rx| hud::spawn(self.cfg.hud.clone(), rx));
-                        self.ready_generation += 1;
-                        self.phase = Phase::Recording {
-                            id,
-                            target,
-                            rec,
-                            hud,
-                        };
-                        self.set_tray(TrayState::Recording, Some(target));
-                        if self.cfg.audio.beep {
-                            audio::play_beep(Beep::Start);
-                        }
-                        if self.cfg.audio.max_duration_secs > 0 {
-                            let tx = self.tx.clone();
-                            let secs = self.cfg.audio.max_duration_secs;
-                            thread::spawn(move || {
-                                thread::sleep(Duration::from_secs(secs));
-                                let _ = tx.send(Event::MaxDuration { id });
-                            });
-                        }
-                        "ok Recording…".to_string()
-                    }
-                    Err(e) => {
-                        notify::error(&format!("Could not start recording: {e}"));
-                        eprintln!("palique: could not start recording: {e}");
-                        self.ready_generation += 1;
-                        self.set_tray(TrayState::Error, None);
-                        format!("err Could not start recording: {e}")
-                    }
+                match self.cfg.engine.backend {
+                    EngineBackend::Whisper => self.start_whisper_recording(target),
+                    EngineBackend::Nemotron => self.start_streaming_recording(target),
                 }
             }
-            Phase::Recording { .. } => {
+            Phase::Recording { .. } | Phase::Streaming { .. } => {
                 self.stop_recording();
                 "ok Transcribing…".to_string()
             }
@@ -221,7 +235,125 @@ impl Service {
         }
     }
 
+    fn schedule_max_duration(&self, id: u64) {
+        if self.cfg.audio.max_duration_secs > 0 {
+            let tx = self.tx.clone();
+            let secs = self.cfg.audio.max_duration_secs;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(secs));
+                let _ = tx.send(Event::MaxDuration { id });
+            });
+        }
+    }
+
+    fn start_whisper_recording(&mut self, target: Target) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (level_tx, level_rx) = if hud::enabled(&self.cfg.hud) {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        match Recorder::start(&self.cfg.audio.device, level_tx, None) {
+            Ok(rec) => {
+                let hud = level_rx.and_then(|rx| hud::spawn(self.cfg.hud.clone(), rx, None));
+                self.ready_generation += 1;
+                self.phase = Phase::Recording {
+                    id,
+                    target,
+                    rec,
+                    hud,
+                };
+                self.set_tray(TrayState::Recording, Some(target));
+                if self.cfg.audio.beep {
+                    audio::play_beep(Beep::Start);
+                }
+                self.schedule_max_duration(id);
+                "ok Recording…".to_string()
+            }
+            Err(e) => {
+                notify::error(&format!("Could not start recording: {e}"));
+                eprintln!("palique: could not start recording: {e}");
+                self.ready_generation += 1;
+                self.set_tray(TrayState::Error, None);
+                format!("err Could not start recording: {e}")
+            }
+        }
+    }
+
+    fn start_streaming_recording(&mut self, target: Target) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        let hud_on = hud::enabled(&self.cfg.hud);
+        let (level_tx, preview_tx, hud_inputs) = if hud_on {
+            let (ltx, lrx) = mpsc::channel();
+            let (ptx, prx) = mpsc::channel();
+            (Some(ltx), Some(ptx), Some((lrx, prx)))
+        } else {
+            (None, None, None)
+        };
+
+        if let Err(e) = self.streaming_tx.send(StreamingRequest::Start {
+            id,
+            language: self.cfg.streaming_language_opt(),
+        }) {
+            let msg = format!("the streaming engine is not available: {e}");
+            notify::error(&format!("Could not start streaming: {msg}"));
+            eprintln!("palique: {msg}");
+            self.ready_generation += 1;
+            self.set_tray(TrayState::Error, None);
+            return format!("err Could not start streaming: {msg}");
+        }
+
+        let engine_tx = self.streaming_tx.clone();
+        let chunk_sink: audio::ChunkSink = Box::new(move |samples| {
+            let _ = engine_tx.send(StreamingRequest::Chunk { id, samples });
+        });
+        match Recorder::start(&self.cfg.audio.device, level_tx, Some(chunk_sink)) {
+            Ok(rec) => {
+                let hud = hud_inputs
+                    .and_then(|(lrx, prx)| hud::spawn(self.cfg.hud.clone(), lrx, Some(prx)));
+                self.ready_generation += 1;
+                self.streaming = Some(StreamingSession {
+                    id,
+                    target,
+                    text: String::new(),
+                    fallback: None,
+                });
+                self.phase = Phase::Streaming {
+                    id,
+                    rec,
+                    hud,
+                    preview_tx,
+                };
+                self.set_tray(TrayState::Recording, Some(target));
+                if self.cfg.audio.beep {
+                    audio::play_beep(Beep::Start);
+                }
+                self.schedule_max_duration(id);
+                "ok Recording…".to_string()
+            }
+            Err(e) => {
+                let _ = self.streaming_tx.send(StreamingRequest::Finish { id });
+                notify::error(&format!("Could not start recording: {e}"));
+                eprintln!("palique: could not start recording: {e}");
+                self.ready_generation += 1;
+                self.set_tray(TrayState::Error, None);
+                format!("err Could not start recording: {e}")
+            }
+        }
+    }
+
     fn stop_recording(&mut self) {
+        match &self.phase {
+            Phase::Recording { .. } => self.stop_whisper_recording(),
+            Phase::Streaming { .. } => self.finish_streaming_capture(),
+            _ => {}
+        }
+    }
+
+    fn stop_whisper_recording(&mut self) {
         let prev = std::mem::replace(&mut self.phase, Phase::Idle);
         let Phase::Recording {
             id,
@@ -267,6 +399,218 @@ impl Service {
             })();
             let _ = tx.send(Event::Transcribed { id, target, result });
         });
+    }
+
+    /// Stops capture (if still active), drops the HUD and tells the streaming
+    /// engine to flush the remaining audio.
+    fn finish_streaming_capture(&mut self) {
+        let prev = std::mem::replace(&mut self.phase, Phase::Idle);
+        let Phase::Streaming { id, rec, hud, .. } = prev else {
+            self.phase = prev;
+            return;
+        };
+        // The HUD hides before switching to Transcribing.
+        drop(hud);
+        let _ = rec.stop();
+        if self.cfg.audio.beep {
+            audio::play_beep(Beep::Stop);
+        }
+        self.phase = Phase::Transcribing { id };
+        self.ready_generation += 1;
+        self.set_tray(TrayState::Transcribing, None);
+        if self
+            .streaming_tx
+            .send(StreamingRequest::Finish { id })
+            .is_err()
+        {
+            self.handle_streaming_finished(id, Err("the streaming engine is not available".into()));
+        }
+    }
+
+    fn handle_streaming_preview(&mut self, id: u64, pending: String) {
+        if !self.streaming.as_ref().is_some_and(|s| s.id == id) {
+            return;
+        }
+        if let Phase::Streaming {
+            id: cur,
+            preview_tx,
+            ..
+        } = &self.phase
+            && *cur == id
+            && let Some(tx) = preview_tx
+        {
+            let _ = tx.send(pending);
+        }
+    }
+
+    fn handle_streaming_commit(&mut self, id: u64, text: String) {
+        let failure = {
+            let Some(session) = self.streaming.as_mut() else {
+                return;
+            };
+            if session.id != id {
+                return;
+            }
+            session.text.push_str(&text);
+            if session.target != Target::Cursor || session.fallback.is_some() {
+                return;
+            }
+            match inject::type_text(&text) {
+                Ok(()) => return,
+                Err(e) => {
+                    session.fallback = Some(e.clone());
+                    e
+                }
+            }
+        };
+        // Cursor insertion failed mid-stream: stop capturing, finish the stream,
+        // and let StreamingFinished copy the full transcription to the clipboard.
+        eprintln!("palique: cursor insertion failed while streaming: {failure}");
+        if matches!(&self.phase, Phase::Streaming { id: cur, .. } if *cur == id) {
+            self.finish_streaming_capture();
+        }
+    }
+
+    fn handle_streaming_finished(&mut self, id: u64, result: Result<Option<String>, String>) {
+        if !self.streaming.as_ref().is_some_and(|s| s.id == id) {
+            return;
+        }
+        if matches!(&self.phase, Phase::Streaming { id: cur, .. } if *cur == id) {
+            // The engine ended before the user stopped (e.g. model load error).
+            let prev = std::mem::replace(&mut self.phase, Phase::Idle);
+            if let Phase::Streaming { rec, hud, .. } = prev {
+                drop(hud);
+                let _ = rec.stop();
+            }
+            if self.cfg.audio.beep {
+                audio::play_beep(Beep::Stop);
+            }
+        } else if matches!(&self.phase, Phase::Transcribing { id: cur } if *cur == id) {
+            self.phase = Phase::Idle;
+        } else {
+            return;
+        }
+
+        let session = self.streaming.take().expect("streaming session checked");
+        let had_committed_text = !session.text.is_empty();
+        let mut text = if had_committed_text {
+            Some(session.text)
+        } else {
+            match &result {
+                Ok(Some(t)) if !t.is_empty() => Some(t.clone()),
+                _ => None,
+            }
+        };
+
+        if let Some(reason) = session.fallback {
+            match text.take() {
+                Some(mut t) => {
+                    self.append_trailing_space(&mut t);
+                    self.last = Some(t.clone());
+                    let msg = match clipboard::copy(&t) {
+                        Ok(()) => format!(
+                            "Could not insert at the cursor ({reason}); the transcription was copied to the clipboard."
+                        ),
+                        Err(ce) => format!(
+                            "Could not insert at the cursor ({reason}) or copy to the clipboard ({ce})."
+                        ),
+                    };
+                    notify::error(&msg);
+                    eprintln!("palique: {msg}");
+                    self.set_tray(TrayState::Error, None);
+                }
+                None => {
+                    let msg = format!("Could not insert at the cursor: {reason}");
+                    notify::error(&msg);
+                    eprintln!("palique: {msg}");
+                    self.set_tray(TrayState::Error, None);
+                }
+            }
+            return;
+        }
+
+        match result {
+            Err(e) => {
+                let msg = match text.take() {
+                    Some(mut t) => {
+                        self.append_trailing_space(&mut t);
+                        self.last = Some(t.clone());
+                        match clipboard::copy(&t) {
+                            Ok(()) => format!(
+                                "Failed to transcribe: {e}; the partial transcription was copied to the clipboard."
+                            ),
+                            Err(ce) => format!(
+                                "Failed to transcribe: {e}; could not copy the partial transcription to the clipboard ({ce})."
+                            ),
+                        }
+                    }
+                    None => format!("Failed to transcribe: {e}"),
+                };
+                notify::error(&msg);
+                eprintln!("palique: {msg}");
+                self.set_tray(TrayState::Error, None);
+            }
+            Ok(_) => match text.take() {
+                Some(mut t) => {
+                    let appended_space = self.append_trailing_space(&mut t);
+                    self.last = Some(t.clone());
+                    match session.target {
+                        Target::Cursor => {
+                            // Text committed during streaming was already typed;
+                            // only the optional trailing space (or an uncommitted
+                            // fallback text) still needs inserting.
+                            let to_type = if had_committed_text {
+                                if appended_space { Some(" ") } else { None }
+                            } else {
+                                Some(t.as_str())
+                            };
+                            if let Some(part) = to_type
+                                && let Err(e) = inject::type_text(part)
+                            {
+                                let msg = match clipboard::copy(&t) {
+                                    Ok(()) => format!(
+                                        "Could not insert at the cursor ({e}); the transcription was copied to the clipboard."
+                                    ),
+                                    Err(ce) => format!(
+                                        "Could not insert at the cursor ({e}) or copy to the clipboard ({ce})."
+                                    ),
+                                };
+                                notify::error(&msg);
+                                eprintln!("palique: {msg}");
+                                self.set_tray(TrayState::Error, None);
+                                return;
+                            }
+                            self.mark_ready();
+                        }
+                        Target::Clipboard => match clipboard::copy(&t) {
+                            Ok(()) => self.mark_ready(),
+                            Err(e) => {
+                                let msg = format!(
+                                    "Could not copy the transcription to the clipboard: {e}"
+                                );
+                                notify::error(&msg);
+                                eprintln!("palique: {msg}");
+                                self.set_tray(TrayState::Error, None);
+                            }
+                        },
+                    }
+                }
+                None => {
+                    notify::error("No voice detected in the recording.");
+                    eprintln!("palique: no voice detected; not delivering text");
+                    self.set_tray(TrayState::Error, None);
+                }
+            },
+        }
+    }
+
+    fn append_trailing_space(&self, text: &mut String) -> bool {
+        if self.cfg.trailing_space && !text.ends_with(' ') && !text.ends_with('\n') {
+            text.push(' ');
+            true
+        } else {
+            false
+        }
     }
 
     fn finish_transcription(
@@ -381,9 +725,16 @@ impl Service {
     }
 
     fn shutdown(&mut self) -> ! {
-        if let Phase::Recording { rec, hud, .. } = std::mem::replace(&mut self.phase, Phase::Idle) {
-            drop(hud);
-            drop(rec);
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Recording { rec, hud, .. } => {
+                drop(hud);
+                drop(rec);
+            }
+            Phase::Streaming { rec, hud, .. } => {
+                drop(hud);
+                drop(rec);
+            }
+            _ => {}
         }
         if let Some(handle) = &self.tray {
             handle.shutdown();
