@@ -48,7 +48,7 @@ Background process that keeps Palique's state, the tray icon, and the transcript
 _Avoid_: daemon
 
 **State**:
-Palique's situation reflected in the tray icon: idle, recording, transcribing, ready, or error.
+Palique's situation reflected in the tray icon: idle, recording, streaming (when the backend is Nemotron; same icon as recording), transcribing, ready, or error.
 _Avoid_: mode
 
 **Streaming backend**:

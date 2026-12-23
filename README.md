@@ -5,7 +5,7 @@ microphone, Whisper transcribes with local models on GPU or CPU, and the text is
 inserted at the cursor position or copied to the clipboard. An optional
 streaming backend (Nemotron 3.5 over NeMo-Speech.cpp) types stable fragments at
 the cursor while you speak. A tray icon shows the state (idle, recording,
-transcribing, ready, or error).
+streaming, transcribing, ready, or error).
 
 ## Features
 
@@ -130,11 +130,13 @@ download the model of the configured backend.
 - **`Mod+D`**: start or stop a dictation that inserts at the cursor.
 - **`Mod+Shift+D`**: start or stop a dictation that copies to the clipboard.
 - **Tray**: left click toggles a dictation with the default target; right click
-  opens the menu (Start dictation/Stop recording, Start clipboard dictation/Stop
-  recording, Copy last transcription, Insert last transcription at cursor, Quit).
-- **Tray icon states**: idle (gray microphone), recording (red), transcribing
-  (amber), ready (green, ~1.5 s after delivery), and error (red with "!",
-  persists until the next dictation).
+  opens the menu (Start dictation/Stop recording or Stop streaming with the
+  Nemotron backend, Start clipboard dictation/Stop recording or Stop streaming,
+  Copy last transcription, Insert last transcription at cursor, Quit).
+- **Tray icon states**: idle (gray microphone), recording (red), streaming (red,
+  labeled "Streaming…" and reusing the recording icon when the backend is
+  Nemotron), transcribing (amber), ready (green, ~1.5 s after delivery), and
+  error (red with "!", persists until the next dictation).
 - **HUD**: only visible during Recording, on all monitors or only the one
   specified in `hud.monitor`; if Wayland or the overlay is not available, a
   warning is logged and dictation keeps working.

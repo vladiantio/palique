@@ -327,12 +327,12 @@ impl Service {
                     hud,
                     preview_tx,
                 };
-                self.set_tray(TrayState::Recording, Some(target));
+                self.set_tray(TrayState::Streaming, Some(target));
                 if self.cfg.audio.beep {
                     audio::play_beep(Beep::Start);
                 }
                 self.schedule_max_duration(id);
-                "ok Recording…".to_string()
+                "ok Streaming…".to_string()
             }
             Err(e) => {
                 let _ = self.streaming_tx.send(StreamingRequest::Finish { id });

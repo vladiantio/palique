@@ -15,6 +15,7 @@ use crate::ipc::IpcCmd;
 pub enum TrayState {
     Idle,
     Recording,
+    Streaming,
     Transcribing,
     Ready,
     Error,
@@ -25,6 +26,7 @@ impl TrayState {
         match self {
             TrayState::Idle => "Idle",
             TrayState::Recording => "Recording…",
+            TrayState::Streaming => "Streaming…",
             TrayState::Transcribing => "Transcribing…",
             TrayState::Ready => "Ready",
             TrayState::Error => "Error",
@@ -73,7 +75,7 @@ icons_for_state!(ICONS_ERROR, "error", "error");
 pub fn icons_for(state: TrayState) -> Vec<Icon> {
     match state {
         TrayState::Idle => ICONS_IDLE.clone(),
-        TrayState::Recording => ICONS_RECORDING.clone(),
+        TrayState::Recording | TrayState::Streaming => ICONS_RECORDING.clone(),
         TrayState::Transcribing => ICONS_TRANSCRIBING.clone(),
         TrayState::Ready => ICONS_READY.clone(),
         TrayState::Error => ICONS_ERROR.clone(),
@@ -140,11 +142,17 @@ impl Tray for PaliqueTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let busy = self.state == TrayState::Transcribing;
+        let streaming = self.state == TrayState::Streaming;
+        let stop_label = if streaming {
+            "Stop streaming"
+        } else {
+            "Stop recording"
+        };
         let recording_cursor = self.recording_target == Some(Target::Cursor);
         let recording_clipboard = self.recording_target == Some(Target::Clipboard);
 
         let (primary_label, primary_enabled) = if recording_cursor {
-            ("Stop recording", true)
+            (stop_label, true)
         } else if recording_clipboard || busy {
             ("Start dictation", false)
         } else {
@@ -152,7 +160,7 @@ impl Tray for PaliqueTray {
         };
 
         let (clip_label, clip_enabled) = if recording_clipboard {
-            ("Stop recording", true)
+            (stop_label, true)
         } else if recording_cursor || busy {
             ("Start clipboard dictation", false)
         } else {
@@ -238,9 +246,37 @@ mod tests {
         assert_eq!(tip.title, "Palique");
         assert_eq!(tip.description, "Idle (Whisper)");
 
-        tray.state = TrayState::Recording;
+        tray.state = TrayState::Streaming;
         tray.engine = EngineBackend::Nemotron;
-        assert_eq!(tray.tool_tip().description, "Recording… (Nemotron)");
+        assert_eq!(tray.tool_tip().description, "Streaming… (Nemotron)");
+    }
+
+    #[test]
+    fn menu_stops_streaming_when_streaming() {
+        let (tx, _rx) = mpsc::channel();
+        let mut tray = PaliqueTray {
+            state: TrayState::Streaming,
+            recording_target: Some(Target::Cursor),
+            has_last: false,
+            engine: EngineBackend::Nemotron,
+            tx,
+        };
+        let labels = |tray: &PaliqueTray| -> Vec<String> {
+            tray.menu()
+                .into_iter()
+                .filter_map(|item| match item {
+                    MenuItem::Standard(item) => Some(item.label),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(labels(&tray)[0], "Stop streaming");
+        tray.recording_target = Some(Target::Clipboard);
+        assert_eq!(labels(&tray)[1], "Stop streaming");
+
+        tray.state = TrayState::Recording;
+        tray.recording_target = Some(Target::Cursor);
+        assert_eq!(labels(&tray)[0], "Stop recording");
     }
 
     #[test]
@@ -248,6 +284,7 @@ mod tests {
         for state in [
             TrayState::Idle,
             TrayState::Recording,
+            TrayState::Streaming,
             TrayState::Transcribing,
             TrayState::Ready,
             TrayState::Error,
