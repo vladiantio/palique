@@ -27,7 +27,7 @@ pub enum Event {
     MaxDuration {
         id: u64,
     },
-    ReadyTimeout {
+    TransientTimeout {
         generation: u64,
     },
     Transcribed {
@@ -85,7 +85,7 @@ struct Service {
     phase: Phase,
     last: Option<String>,
     next_id: u64,
-    ready_generation: u64,
+    tray_generation: u64,
     engine_tx: Sender<EngineRequest>,
     streaming_tx: Sender<StreamingRequest>,
     streaming: Option<StreamingSession>,
@@ -123,7 +123,7 @@ pub fn run_service() -> Result<(), String> {
         phase: Phase::Idle,
         last: None,
         next_id: 1,
-        ready_generation: 0,
+        tray_generation: 0,
         engine_tx,
         streaming_tx,
         streaming: None,
@@ -154,9 +154,21 @@ impl Service {
     }
 
     fn set_tray(&mut self, state: TrayState, recording_target: Option<Target>) {
+        self.tray_generation += 1;
         self.tray_state = state;
         self.recording_target = recording_target;
         self.refresh_tray();
+    }
+
+    /// Shows a state that returns to Idle on its own after a short delay.
+    fn show_transient(&mut self, state: TrayState) {
+        self.set_tray(state, None);
+        let generation = self.tray_generation;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1500));
+            let _ = tx.send(Event::TransientTimeout { generation });
+        });
     }
 
     fn handle_event(&mut self, event: Event) {
@@ -183,9 +195,9 @@ impl Service {
                     self.stop_recording();
                 }
             }
-            Event::ReadyTimeout { generation } => {
-                if generation == self.ready_generation
-                    && self.tray_state == TrayState::Ready
+            Event::TransientTimeout { generation } => {
+                if generation == self.tray_generation
+                    && matches!(self.tray_state, TrayState::Ready | TrayState::Error)
                     && matches!(self.phase, Phase::Idle)
                 {
                     self.set_tray(TrayState::Idle, None);
@@ -258,7 +270,6 @@ impl Service {
         match Recorder::start(&self.cfg.audio.device, level_tx, None) {
             Ok(rec) => {
                 let hud = level_rx.and_then(|rx| hud::spawn(self.cfg.hud.clone(), rx, None));
-                self.ready_generation += 1;
                 self.phase = Phase::Recording {
                     id,
                     target,
@@ -275,8 +286,7 @@ impl Service {
             Err(e) => {
                 notify::error(&format!("Could not start recording: {e}"));
                 eprintln!("palique: could not start recording: {e}");
-                self.ready_generation += 1;
-                self.set_tray(TrayState::Error, None);
+                self.show_transient(TrayState::Error);
                 format!("err Could not start recording: {e}")
             }
         }
@@ -301,8 +311,7 @@ impl Service {
             let msg = format!("the streaming engine is not available: {e}");
             notify::error(&format!("Could not start streaming: {msg}"));
             eprintln!("palique: {msg}");
-            self.ready_generation += 1;
-            self.set_tray(TrayState::Error, None);
+            self.show_transient(TrayState::Error);
             return format!("err Could not start streaming: {msg}");
         }
 
@@ -314,7 +323,6 @@ impl Service {
             Ok(rec) => {
                 let hud = hud_inputs
                     .and_then(|(lrx, prx)| hud::spawn(self.cfg.hud.clone(), lrx, Some(prx)));
-                self.ready_generation += 1;
                 self.streaming = Some(StreamingSession {
                     id,
                     target,
@@ -338,8 +346,7 @@ impl Service {
                 let _ = self.streaming_tx.send(StreamingRequest::Finish { id });
                 notify::error(&format!("Could not start recording: {e}"));
                 eprintln!("palique: could not start recording: {e}");
-                self.ready_generation += 1;
-                self.set_tray(TrayState::Error, None);
+                self.show_transient(TrayState::Error);
                 format!("err Could not start recording: {e}")
             }
         }
@@ -372,7 +379,6 @@ impl Service {
             audio::play_beep(Beep::Stop);
         }
         self.phase = Phase::Transcribing { id };
-        self.ready_generation += 1;
         self.set_tray(TrayState::Transcribing, None);
 
         if !audio::has_speech(&samples) {
@@ -416,7 +422,6 @@ impl Service {
             audio::play_beep(Beep::Stop);
         }
         self.phase = Phase::Transcribing { id };
-        self.ready_generation += 1;
         self.set_tray(TrayState::Transcribing, None);
         if self
             .streaming_tx
@@ -517,13 +522,13 @@ impl Service {
                     };
                     notify::error(&msg);
                     eprintln!("palique: {msg}");
-                    self.set_tray(TrayState::Error, None);
+                    self.show_transient(TrayState::Error);
                 }
                 None => {
                     let msg = format!("Could not insert at the cursor: {reason}");
                     notify::error(&msg);
                     eprintln!("palique: {msg}");
-                    self.set_tray(TrayState::Error, None);
+                    self.show_transient(TrayState::Error);
                 }
             }
             return;
@@ -548,7 +553,7 @@ impl Service {
                 };
                 notify::error(&msg);
                 eprintln!("palique: {msg}");
-                self.set_tray(TrayState::Error, None);
+                self.show_transient(TrayState::Error);
             }
             Ok(_) => match text.take() {
                 Some(mut t) => {
@@ -577,7 +582,7 @@ impl Service {
                                 };
                                 notify::error(&msg);
                                 eprintln!("palique: {msg}");
-                                self.set_tray(TrayState::Error, None);
+                                self.show_transient(TrayState::Error);
                                 return;
                             }
                             self.mark_ready();
@@ -590,7 +595,7 @@ impl Service {
                                 );
                                 notify::error(&msg);
                                 eprintln!("palique: {msg}");
-                                self.set_tray(TrayState::Error, None);
+                                self.show_transient(TrayState::Error);
                             }
                         },
                     }
@@ -598,7 +603,7 @@ impl Service {
                 None => {
                     notify::error("No voice detected in the recording.");
                     eprintln!("palique: no voice detected; not delivering text");
-                    self.set_tray(TrayState::Error, None);
+                    self.show_transient(TrayState::Error);
                 }
             },
         }
@@ -635,12 +640,12 @@ impl Service {
             Ok(None) => {
                 notify::error("No voice detected in the recording.");
                 eprintln!("palique: no voice detected; not delivering text");
-                self.set_tray(TrayState::Error, None);
+                self.show_transient(TrayState::Error);
             }
             Err(e) => {
                 notify::error(&format!("Failed to transcribe: {e}"));
                 eprintln!("palique: transcription failed: {e}");
-                self.set_tray(TrayState::Error, None);
+                self.show_transient(TrayState::Error);
             }
         }
     }
@@ -661,7 +666,7 @@ impl Service {
                     };
                     notify::error(&msg);
                     eprintln!("palique: {msg}");
-                    self.set_tray(TrayState::Error, None);
+                    self.show_transient(TrayState::Error);
                 }
             },
             Target::Clipboard => match clipboard::copy(text) {
@@ -670,21 +675,14 @@ impl Service {
                     let msg = format!("Could not copy the transcription to the clipboard: {e}");
                     notify::error(&msg);
                     eprintln!("palique: {msg}");
-                    self.set_tray(TrayState::Error, None);
+                    self.show_transient(TrayState::Error);
                 }
             },
         }
     }
 
     fn mark_ready(&mut self) {
-        self.ready_generation += 1;
-        let generation = self.ready_generation;
-        self.set_tray(TrayState::Ready, None);
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(1500));
-            let _ = tx.send(Event::ReadyTimeout { generation });
-        });
+        self.show_transient(TrayState::Ready);
     }
 
     fn copy_last(&mut self) -> String {

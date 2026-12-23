@@ -136,7 +136,7 @@ download the model of the configured backend.
 - **Tray icon states**: idle (gray microphone), recording (red), streaming (red,
   labeled "Streaming…" and reusing the recording icon when the backend is
   Nemotron), transcribing (amber), ready (green, ~1.5 s after delivery), and
-  error (red with "!", persists until the next dictation).
+  error (red with "!", ~1.5 s, then back to idle).
 - **HUD**: only visible during Recording, on all monitors or only the one
   specified in `hud.monitor`; if Wayland or the overlay is not available, a
   warning is logged and dictation keeps working.
