@@ -193,6 +193,15 @@ pub enum EngineBackend {
     Nemotron,
 }
 
+impl EngineBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            EngineBackend::Whisper => "Whisper",
+            EngineBackend::Nemotron => "Nemotron",
+        }
+    }
+}
+
 fn deserialize_engine_backend<'de, D>(deserializer: D) -> Result<EngineBackend, D::Error>
 where
     D: serde::Deserializer<'de>,

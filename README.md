@@ -30,8 +30,9 @@ transcribing, ready, or error).
   `zwp_virtual_keyboard_v1` protocol (custom injector, no `wtype` or `ydotool`);
   if insertion fails, the transcription is copied to the clipboard and a
   notification is shown.
-- **SNI tray**: icon with states, context menu, and left click to dictate;
-  implemented with pure D-Bus (`ksni`), no graphics toolkit.
+- **SNI tray**: icon with states, contextual tooltip with the state and active
+  transcription engine (Whisper or Nemotron), context menu, and left click to
+  dictate; implemented with pure D-Bus (`ksni`), no graphics toolkit.
 - **Waveform HUD**: while recording, a Wayland overlay (`wlr-layer-shell`) shows
   a real-time waveform without stealing focus or clicks; it hides when recording
   stops. Drawn in software with SHM buffers, no GTK or external dependencies.

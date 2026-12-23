@@ -7,7 +7,7 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, ToolTip, Tray};
 
-use crate::config::Target;
+use crate::config::{EngineBackend, Target};
 use crate::controller::Event;
 use crate::ipc::IpcCmd;
 
@@ -84,6 +84,7 @@ pub struct PaliqueTray {
     pub state: TrayState,
     pub recording_target: Option<Target>,
     pub has_last: bool,
+    pub engine: EngineBackend,
     tx: Sender<Event>,
 }
 
@@ -127,7 +128,7 @@ impl Tray for PaliqueTray {
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: "Palique".into(),
-            description: self.state.label().into(),
+            description: format!("{} ({})", self.state.label(), self.engine.label()),
             ..Default::default()
         }
     }
@@ -180,7 +181,11 @@ impl Tray for PaliqueTray {
 }
 
 /// Registers the tray icon. Returns `None` if no tray is available.
-pub fn spawn(tx: Sender<Event>, initial_state: TrayState) -> Option<Handle<PaliqueTray>> {
+pub fn spawn(
+    tx: Sender<Event>,
+    initial_state: TrayState,
+    engine: EngineBackend,
+) -> Option<Handle<PaliqueTray>> {
     if std::env::var_os("PALIQUE_NO_TRAY").is_some() {
         return None;
     }
@@ -188,6 +193,7 @@ pub fn spawn(tx: Sender<Event>, initial_state: TrayState) -> Option<Handle<Paliq
         state: initial_state,
         recording_target: None,
         has_last: false,
+        engine,
         tx,
     };
     match tray.assume_sni_available(true).spawn() {
@@ -216,6 +222,26 @@ pub fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn tooltip_shows_state_and_engine() {
+        let (tx, _rx) = mpsc::channel();
+        let mut tray = PaliqueTray {
+            state: TrayState::Idle,
+            recording_target: None,
+            has_last: false,
+            engine: EngineBackend::Whisper,
+            tx,
+        };
+        let tip = tray.tool_tip();
+        assert_eq!(tip.title, "Palique");
+        assert_eq!(tip.description, "Idle (Whisper)");
+
+        tray.state = TrayState::Recording;
+        tray.engine = EngineBackend::Nemotron;
+        assert_eq!(tray.tool_tip().description, "Recording… (Nemotron)");
+    }
 
     #[test]
     fn icons_have_expected_argb_sizes() {

@@ -109,7 +109,7 @@ pub fn run_service() -> Result<(), String> {
         .map_err(|e| format!("could not open socket {}: {e}", sock.display()))?;
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
-    let tray = tray::spawn(tx.clone(), TrayState::Idle);
+    let tray = tray::spawn(tx.clone(), TrayState::Idle, cfg.engine.backend);
     ipc::spawn_server(listener, tx.clone());
     let (engine_tx, _engine_handle) = engine::spawn_engine(cfg.clone());
     let (streaming_tx, _streaming_handle) = streaming::spawn_engine(cfg.clone(), tx.clone());
