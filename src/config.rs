@@ -200,6 +200,13 @@ impl EngineBackend {
             EngineBackend::Nemotron => "Nemotron",
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EngineBackend::Whisper => "whisper",
+            EngineBackend::Nemotron => "nemotron",
+        }
+    }
 }
 
 fn deserialize_engine_backend<'de, D>(deserializer: D) -> Result<EngineBackend, D::Error>
@@ -644,6 +651,164 @@ pub fn ensure_parent(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Updates `[engine] backend` in the config file, preserving the rest of the
+/// file (comments and formatting included). Creates the default template with
+/// the chosen backend if the config does not exist yet.
+pub fn save_engine_backend(backend: EngineBackend) -> Result<(), String> {
+    let path = config_path();
+    let exists = path.exists();
+    let content = if exists {
+        fs::read_to_string(&path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?
+    } else {
+        DEFAULT_CONFIG_TOML.to_string()
+    };
+    let updated = patch_engine_backend(&content, backend);
+    if exists && updated == content {
+        return Ok(());
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(config_dir())
+        .map_err(|e| format!("could not create {}: {e}", config_dir().display()))?;
+    fs::write(&path, updated).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn find_comment(s: &str) -> Option<usize> {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '#' if !in_string => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn table_header(trimmed: &str) -> Option<String> {
+    if let Some(rest) = trimmed.strip_prefix("[[") {
+        let end = rest.find("]]")?;
+        return Some(format!("[[{}]]", rest[..end].trim()));
+    }
+    let rest = trimmed.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    Some(rest[..end].trim().to_string())
+}
+
+fn line_key(trimmed: &str) -> Option<&str> {
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    let eq = trimmed.find('=')?;
+    Some(trimmed[..eq].trim_end())
+}
+
+fn patch_engine_backend(content: &str, backend: EngineBackend) -> String {
+    let value = backend.as_str();
+    let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(content.len() + 32);
+    let mut at_top_level = true;
+    let mut in_engine = false;
+    let mut replaced = false;
+    let mut engine_insert_pos: Option<usize> = None;
+
+    for line in content.split_inclusive('\n') {
+        let (body, ending) = if let Some(b) = line.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = line.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (line, "")
+        };
+        let trimmed = body.trim_start();
+        if trimmed.starts_with('[') {
+            at_top_level = false;
+            in_engine = table_header(trimmed).as_deref() == Some("engine");
+            out.push_str(line);
+            if in_engine {
+                engine_insert_pos = Some(out.len());
+            }
+            continue;
+        }
+
+        if !replaced {
+            let key = line_key(trimmed);
+            let expected = if in_engine {
+                Some("backend")
+            } else if at_top_level {
+                Some("engine.backend")
+            } else {
+                None
+            };
+            if let Some(expected) = expected
+                && key == Some(expected)
+            {
+                let indent_len = body.len() - trimmed.len();
+                let eq = body.find('=').expect("key line has '='");
+                let after_eq = &body[eq + 1..];
+                let comment = find_comment(after_eq).map(|i| &after_eq[i..]);
+                out.push_str(&body[..indent_len]);
+                out.push_str(expected);
+                out.push_str(" = \"");
+                out.push_str(value);
+                out.push('"');
+                if let Some(c) = comment {
+                    out.push(' ');
+                    out.push_str(c);
+                }
+                out.push_str(ending);
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+
+    if replaced {
+        return out;
+    }
+
+    if let Some(pos) = engine_insert_pos {
+        let at_line_start = pos > 0 && out.as_bytes()[pos - 1] == b'\n';
+        let mut ins = String::new();
+        if !at_line_start {
+            ins.push_str(nl);
+        }
+        ins.push_str("backend = \"");
+        ins.push_str(value);
+        ins.push('"');
+        ins.push_str(nl);
+        out.insert_str(pos, &ins);
+        return out;
+    }
+
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push_str(nl);
+        }
+        let double_nl = format!("{nl}{nl}");
+        if !out.ends_with(&double_nl) {
+            out.push_str(nl);
+        }
+    }
+    out.push_str("[engine]");
+    out.push_str(nl);
+    out.push_str("backend = \"");
+    out.push_str(value);
+    out.push('"');
+    out.push_str(nl);
+    out
+}
+
 /// Writes the default config if it does not exist; never overwrites an existing one.
 pub fn write_default_config_if_missing() -> Result<bool, String> {
     let path = config_path();
@@ -804,5 +969,42 @@ mod tests {
         let mut cfg = Config::default();
         cfg.model.name = "../secret".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn patches_engine_backend_preserving_the_rest() {
+        let source = "# top comment\nlanguage = \"es\"\n\n[engine] # backend\n# keep this\nbackend = \"whisper\" # inline comment\n\n[streaming]\nmodel = \"x.gguf\"\n";
+        let patched = patch_engine_backend(source, EngineBackend::Nemotron);
+        assert_eq!(
+            patched,
+            "# top comment\nlanguage = \"es\"\n\n[engine] # backend\n# keep this\nbackend = \"nemotron\" # inline comment\n\n[streaming]\nmodel = \"x.gguf\"\n"
+        );
+        let cfg: Config = toml::from_str(&patched).expect("valid patched config");
+        assert_eq!(cfg.engine.backend, EngineBackend::Nemotron);
+    }
+
+    #[test]
+    fn patches_engine_backend_inserting_missing_key_or_section() {
+        let without_key = "[engine]\n# no backend yet\n\n[streaming]\nmodel = \"x.gguf\"\n";
+        let patched = patch_engine_backend(without_key, EngineBackend::Nemotron);
+        assert_eq!(
+            patched,
+            "[engine]\nbackend = \"nemotron\"\n# no backend yet\n\n[streaming]\nmodel = \"x.gguf\"\n"
+        );
+
+        let without_section = "language = \"es\"\n\n[streaming]\nmodel = \"x.gguf\"\n";
+        let patched = patch_engine_backend(without_section, EngineBackend::Nemotron);
+        assert!(patched.starts_with(without_section));
+        assert!(patched.ends_with("\n[engine]\nbackend = \"nemotron\"\n"));
+        let cfg: Config = toml::from_str(&patched).expect("valid patched config");
+        assert_eq!(cfg.engine.backend, EngineBackend::Nemotron);
+    }
+
+    #[test]
+    fn patched_default_template_has_selected_backend() {
+        let patched = patch_engine_backend(DEFAULT_CONFIG_TOML, EngineBackend::Nemotron);
+        let cfg: Config = toml::from_str(&patched).expect("valid patched template");
+        assert_eq!(cfg.engine.backend, EngineBackend::Nemotron);
+        assert!(patched.contains("# Transcription backend:"));
     }
 }

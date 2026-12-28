@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use std::sync::mpsc::Sender;
 
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Icon, ToolTip, Tray};
 
 use crate::config::{EngineBackend, Target};
@@ -108,6 +108,43 @@ impl PaliqueTray {
         }
         .into()
     }
+
+    fn engine_menu(engine: EngineBackend, enabled: bool) -> MenuItem<Self> {
+        let selected = match engine {
+            EngineBackend::Whisper => 0,
+            EngineBackend::Nemotron => 1,
+        };
+        SubMenu {
+            label: "Engine".into(),
+            enabled,
+            submenu: vec![RadioGroup {
+                selected,
+                select: Box::new(|tray: &mut Self, index: usize| {
+                    let backend = match index {
+                        0 => EngineBackend::Whisper,
+                        1 => EngineBackend::Nemotron,
+                        _ => return,
+                    };
+                    let _ = tray.tx.send(Event::EngineSelected(backend));
+                }),
+                options: vec![
+                    RadioItem {
+                        label: EngineBackend::Whisper.label().into(),
+                        enabled,
+                        ..Default::default()
+                    },
+                    RadioItem {
+                        label: EngineBackend::Nemotron.label().into(),
+                        enabled,
+                        ..Default::default()
+                    },
+                ],
+            }
+            .into()],
+            ..Default::default()
+        }
+        .into()
+    }
 }
 
 impl Tray for PaliqueTray {
@@ -166,6 +203,10 @@ impl Tray for PaliqueTray {
         } else {
             ("Start clipboard dictation", true)
         };
+        let engine_enabled = !matches!(
+            self.state,
+            TrayState::Recording | TrayState::Streaming | TrayState::Transcribing
+        );
 
         vec![
             Self::item(primary_label, primary_enabled, |t| {
@@ -180,6 +221,8 @@ impl Tray for PaliqueTray {
             Self::item("Insert last transcription at cursor", self.has_last, |t| {
                 t.send(IpcCmd::TypeLast);
             }),
+            MenuItem::Separator,
+            Self::engine_menu(self.engine, engine_enabled),
             MenuItem::Separator,
             Self::item("Quit", true, |t| {
                 let _ = t.tx.send(Event::Quit);
@@ -219,11 +262,13 @@ pub fn update(
     state: TrayState,
     recording_target: Option<Target>,
     has_last: bool,
+    engine: EngineBackend,
 ) {
     handle.update(|tray| {
         tray.state = state;
         tray.recording_target = recording_target;
         tray.has_last = has_last;
+        tray.engine = engine;
     });
 }
 
@@ -277,6 +322,61 @@ mod tests {
         tray.state = TrayState::Recording;
         tray.recording_target = Some(Target::Cursor);
         assert_eq!(labels(&tray)[0], "Stop recording");
+    }
+
+    #[test]
+    fn engine_menu_marks_active_and_disables_while_busy() {
+        let (tx, rx) = mpsc::channel();
+        let mut tray = PaliqueTray {
+            state: TrayState::Idle,
+            recording_target: None,
+            has_last: false,
+            engine: EngineBackend::Whisper,
+            tx,
+        };
+        fn engine_submenu(tray: &PaliqueTray) -> SubMenu<PaliqueTray> {
+            tray.menu()
+                .into_iter()
+                .find_map(|item| match item {
+                    MenuItem::SubMenu(sub) if sub.label == "Engine" => Some(sub),
+                    _ => None,
+                })
+                .expect("engine submenu")
+        }
+
+        let sub = engine_submenu(&tray);
+        assert!(sub.enabled);
+        let MenuItem::RadioGroup(group) = &sub.submenu[0] else {
+            panic!("expected radio group");
+        };
+        assert_eq!(group.selected, 0);
+        assert_eq!(group.options[0].label, "Whisper");
+        assert_eq!(group.options[1].label, "Nemotron");
+        assert!(group.options.iter().all(|option| option.enabled));
+
+        (group.select)(&mut tray, 1);
+        match rx.try_recv().expect("engine event") {
+            Event::EngineSelected(EngineBackend::Nemotron) => {}
+            _ => panic!("unexpected event"),
+        }
+
+        for state in [
+            TrayState::Recording,
+            TrayState::Streaming,
+            TrayState::Transcribing,
+        ] {
+            tray.state = state;
+            let sub = engine_submenu(&tray);
+            assert!(!sub.enabled);
+            let MenuItem::RadioGroup(group) = &sub.submenu[0] else {
+                panic!("expected radio group");
+            };
+            assert!(group.options.iter().all(|option| !option.enabled));
+        }
+        for state in [TrayState::Idle, TrayState::Ready, TrayState::Error] {
+            tray.state = state;
+            assert!(engine_submenu(&tray).enabled);
+        }
     }
 
     #[test]

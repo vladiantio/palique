@@ -17,6 +17,8 @@ pub enum StreamingRequest {
     Start { id: u64, language: Option<String> },
     Chunk { id: u64, samples: Vec<f32> },
     Finish { id: u64 },
+    /// Releases the loaded model immediately (used when switching engines).
+    Unload,
 }
 
 struct Loaded {
@@ -136,6 +138,17 @@ fn engine_loop(cfg: Config, rx: Receiver<StreamingRequest>, event_tx: Sender<Eve
                     }
                 })();
                 let _ = event_tx.send(Event::StreamingFinished { id, result });
+            }
+            StreamingRequest::Unload => {
+                if let Some(old) = active.take() {
+                    let _ = event_tx.send(Event::StreamingFinished {
+                        id: old.id,
+                        result: Err("streaming session stopped by engine switch".into()),
+                    });
+                }
+                if model.take().is_some() {
+                    eprintln!("palique: streaming model released after engine switch");
+                }
             }
         }
     }

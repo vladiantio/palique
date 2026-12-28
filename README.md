@@ -132,7 +132,10 @@ download the model of the configured backend.
 - **Tray**: left click toggles a dictation with the default target; right click
   opens the menu (Start dictation/Stop recording or Stop streaming with the
   Nemotron backend, Start clipboard dictation/Stop recording or Stop streaming,
-  Copy last transcription, Insert last transcription at cursor, Quit).
+  Copy last transcription, Insert last transcription at cursor, Engine submenu
+  to switch between Whisper and Nemotron, Quit). Switching engines applies
+  immediately, unloads the previous model, saves `[engine] backend` to
+  `config.toml`, and is disabled while a dictation is in progress.
 - **Tray icon states**: idle (gray microphone), recording (red), streaming (red,
   labeled "Streaming…" and reusing the recording icon when the backend is
   Nemotron), transcribing (amber), ready (green, ~1.5 s after delivery), and

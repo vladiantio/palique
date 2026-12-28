@@ -14,6 +14,8 @@ pub enum EngineRequest {
         samples: Vec<f32>,
         reply: Sender<Result<Option<String>, String>>,
     },
+    /// Releases the loaded model immediately (used when switching engines).
+    Unload,
 }
 
 /// Starts the engine thread. The model is loaded on the first request and
@@ -53,11 +55,18 @@ fn engine_loop(cfg: Config, rx: Receiver<EngineRequest>) {
             }
         };
 
-        let Some(EngineRequest::Transcribe { samples, reply }) = msg else {
-            continue;
-        };
-        let result = transcribe(&mut ctx, &cfg, &samples);
-        let _ = reply.send(result);
+        match msg {
+            Some(EngineRequest::Transcribe { samples, reply }) => {
+                let result = transcribe(&mut ctx, &cfg, &samples);
+                let _ = reply.send(result);
+            }
+            Some(EngineRequest::Unload) => {
+                if ctx.take().is_some() {
+                    eprintln!("palique: model released after engine switch");
+                }
+            }
+            None => {}
+        }
     }
 }
 

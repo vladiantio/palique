@@ -47,6 +47,7 @@ pub enum Event {
         id: u64,
         result: Result<Option<String>, String>,
     },
+    EngineSelected(EngineBackend),
 }
 
 enum Phase {
@@ -149,6 +150,7 @@ impl Service {
                 self.tray_state,
                 self.recording_target,
                 self.last.is_some(),
+                self.cfg.engine.backend,
             );
         }
     }
@@ -215,7 +217,41 @@ impl Service {
             Event::StreamingFinished { id, result } => {
                 self.handle_streaming_finished(id, result);
             }
+            Event::EngineSelected(backend) => self.select_engine(backend),
         }
+    }
+
+    fn select_engine(&mut self, backend: EngineBackend) {
+        if !matches!(self.phase, Phase::Idle) {
+            return;
+        }
+        let previous = self.cfg.engine.backend;
+        if previous == backend {
+            return;
+        }
+        self.cfg.engine.backend = backend;
+        match previous {
+            EngineBackend::Whisper => {
+                let _ = self.engine_tx.send(EngineRequest::Unload);
+            }
+            EngineBackend::Nemotron => {
+                let _ = self.streaming_tx.send(StreamingRequest::Unload);
+            }
+        }
+        self.refresh_tray();
+        if let Err(e) = config::save_engine_backend(backend) {
+            let msg = format!("Could not save the transcription engine: {e}");
+            notify::error(&msg);
+            eprintln!("palique: {msg}");
+        }
+        notify::send(
+            "Palique",
+            &format!("Transcription engine: {}", backend.label()),
+        );
+        eprintln!(
+            "palique: transcription engine switched to {}",
+            backend.label()
+        );
     }
 
     fn handle_command(&mut self, cmd: IpcCmd) -> String {
