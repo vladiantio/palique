@@ -1,4 +1,4 @@
-//! Palique — local, offline voice dictation (Whisper/TinyASR batch or Nemotron streaming).
+//! Palique — local, offline voice dictation (Whisper/TinyASR batch or Nemotron/TinyASR streaming).
 
 mod agreement;
 mod audio;
@@ -262,10 +262,12 @@ fn download_configured_model(cfg: &config::Config) -> u8 {
         config::EngineBackend::Nemotron => {
             download::ensure_streaming_model(&cfg.streaming.model, false)
         }
-        config::EngineBackend::Tinyasr => match cfg.tinyasr_pack() {
-            Ok(pack) => download::ensure_tinyasr_models(pack, false).map(|(asr, _)| asr),
-            Err(e) => Err(e),
-        },
+        config::EngineBackend::Tinyasr | config::EngineBackend::TinyasrStream => {
+            match cfg.tinyasr_pack() {
+                Ok(pack) => download::ensure_tinyasr_models(pack, false).map(|(asr, _)| asr),
+                Err(e) => Err(e),
+            }
+        }
     };
     match result {
         Ok(path) => {

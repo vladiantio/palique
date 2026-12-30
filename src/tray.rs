@@ -114,6 +114,7 @@ impl PaliqueTray {
             EngineBackend::Whisper => 0,
             EngineBackend::Nemotron => 1,
             EngineBackend::Tinyasr => 2,
+            EngineBackend::TinyasrStream => 3,
         };
         SubMenu {
             label: "Engine".into(),
@@ -125,6 +126,7 @@ impl PaliqueTray {
                         0 => EngineBackend::Whisper,
                         1 => EngineBackend::Nemotron,
                         2 => EngineBackend::Tinyasr,
+                        3 => EngineBackend::TinyasrStream,
                         _ => return,
                     };
                     let _ = tray.tx.send(Event::EngineSelected(backend));
@@ -142,6 +144,11 @@ impl PaliqueTray {
                     },
                     RadioItem {
                         label: EngineBackend::Tinyasr.label().into(),
+                        enabled,
+                        ..Default::default()
+                    },
+                    RadioItem {
+                        label: EngineBackend::TinyasrStream.label().into(),
                         enabled,
                         ..Default::default()
                     },
@@ -301,6 +308,11 @@ mod tests {
         tray.state = TrayState::Streaming;
         tray.engine = EngineBackend::Nemotron;
         assert_eq!(tray.tool_tip().description, "Streaming… (Nemotron)");
+        tray.engine = EngineBackend::TinyasrStream;
+        assert_eq!(
+            tray.tool_tip().description,
+            "Streaming… (TinyASR Streaming)"
+        );
     }
 
     #[test]
@@ -360,6 +372,7 @@ mod tests {
         assert_eq!(group.options[0].label, "Whisper");
         assert_eq!(group.options[1].label, "Nemotron");
         assert_eq!(group.options[2].label, "TinyASR");
+        assert_eq!(group.options[3].label, "TinyASR Streaming");
         assert!(group.options.iter().all(|option| option.enabled));
 
         (group.select)(&mut tray, 1);
@@ -370,6 +383,11 @@ mod tests {
         (group.select)(&mut tray, 2);
         match rx.try_recv().expect("engine event") {
             Event::EngineSelected(EngineBackend::Tinyasr) => {}
+            _ => panic!("unexpected event"),
+        }
+        (group.select)(&mut tray, 3);
+        match rx.try_recv().expect("engine event") {
+            Event::EngineSelected(EngineBackend::TinyasrStream) => {}
             _ => panic!("unexpected event"),
         }
 

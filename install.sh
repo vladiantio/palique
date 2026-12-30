@@ -105,7 +105,8 @@ device = "auto"
 
 [engine]
 # Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
-# or "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto").
+# "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto"),
+# or "tinyasr-stream" (streaming, CPU only; needs a concrete language, not "auto").
 backend = "whisper"
 
 [streaming]
@@ -115,6 +116,17 @@ model = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
 chunk_ms = 320
 # Trailing silence in ms that finalizes an utterance while streaming.
 endpoint_ms = 800
+
+[tinyasr]
+# TinyASR batch and streaming options (CPU only; the model pack comes from language).
+# Beam width of the full-context pass (1 = greedy, faster; 4 = default; range 1–8).
+beam = 4
+# Compute threads: 0 = all available cores (range 0–256; 1 = single thread).
+threads = 0
+# Save CPU in streaming sessions (tinyasr-stream only).
+low_cpu = false
+# Words or phrases to bias recognition toward (names, jargon).
+hotwords = []
 
 [delivery]
 # Target of `palique toggle` with no options and of the left click in the tray:

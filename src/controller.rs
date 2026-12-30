@@ -115,7 +115,7 @@ pub fn run_service() -> Result<(), String> {
     let tray = tray::spawn(tx.clone(), TrayState::Idle, cfg.engine.backend);
     ipc::spawn_server(listener, tx.clone());
     let (engine_tx, _engine_handle) = engine::spawn_engine(cfg.clone());
-    let (tinyasr_tx, _tinyasr_handle) = tinyasr::spawn_engine(cfg.clone());
+    let (tinyasr_tx, _tinyasr_handle) = tinyasr::spawn_engine(cfg.clone(), tx.clone());
     let (streaming_tx, _streaming_handle) = streaming::spawn_engine(cfg.clone(), tx.clone());
 
     let mut svc = Service {
@@ -234,15 +234,18 @@ impl Service {
             return;
         }
         self.cfg.engine.backend = backend;
-        match previous {
-            EngineBackend::Whisper => {
-                let _ = self.engine_tx.send(EngineRequest::Unload);
-            }
-            EngineBackend::Nemotron => {
-                let _ = self.streaming_tx.send(StreamingRequest::Unload);
-            }
-            EngineBackend::Tinyasr => {
-                let _ = self.tinyasr_tx.send(TinyAsrRequest::Unload);
+        // Batch and streaming TinyASR share one engine thread and model.
+        if !(previous.is_tinyasr() && backend.is_tinyasr()) {
+            match previous {
+                EngineBackend::Whisper => {
+                    let _ = self.engine_tx.send(EngineRequest::Unload);
+                }
+                EngineBackend::Nemotron => {
+                    let _ = self.streaming_tx.send(StreamingRequest::Unload);
+                }
+                EngineBackend::Tinyasr | EngineBackend::TinyasrStream => {
+                    let _ = self.tinyasr_tx.send(TinyAsrRequest::Unload);
+                }
             }
         }
         self.refresh_tray();
@@ -279,7 +282,9 @@ impl Service {
                     EngineBackend::Whisper | EngineBackend::Tinyasr => {
                         self.start_batch_recording(target)
                     }
-                    EngineBackend::Nemotron => self.start_streaming_recording(target),
+                    EngineBackend::Nemotron | EngineBackend::TinyasrStream => {
+                        self.start_streaming_recording(target)
+                    }
                 }
             }
             Phase::Recording { .. } | Phase::Streaming { .. } => {
@@ -349,10 +354,21 @@ impl Service {
             (None, None, None)
         };
 
-        if let Err(e) = self.streaming_tx.send(StreamingRequest::Start {
-            id,
-            language: self.cfg.streaming_language_opt(),
-        }) {
+        let backend = self.cfg.engine.backend;
+        let start_result = match backend {
+            EngineBackend::TinyasrStream => self
+                .tinyasr_tx
+                .send(TinyAsrRequest::Start { id })
+                .map_err(|e| e.to_string()),
+            _ => self
+                .streaming_tx
+                .send(StreamingRequest::Start {
+                    id,
+                    language: self.cfg.streaming_language_opt(),
+                })
+                .map_err(|e| e.to_string()),
+        };
+        if let Err(e) = start_result {
             let msg = format!("the streaming engine is not available: {e}");
             notify::error(&format!("Could not start streaming: {msg}"));
             eprintln!("palique: {msg}");
@@ -360,10 +376,20 @@ impl Service {
             return format!("err Could not start streaming: {msg}");
         }
 
-        let engine_tx = self.streaming_tx.clone();
-        let chunk_sink: audio::ChunkSink = Box::new(move |samples| {
-            let _ = engine_tx.send(StreamingRequest::Chunk { id, samples });
-        });
+        let chunk_sink: audio::ChunkSink = match backend {
+            EngineBackend::TinyasrStream => {
+                let engine_tx = self.tinyasr_tx.clone();
+                Box::new(move |samples| {
+                    let _ = engine_tx.send(TinyAsrRequest::Chunk { id, samples });
+                })
+            }
+            _ => {
+                let engine_tx = self.streaming_tx.clone();
+                Box::new(move |samples| {
+                    let _ = engine_tx.send(StreamingRequest::Chunk { id, samples });
+                })
+            }
+        };
         match Recorder::start(&self.cfg.audio.device, level_tx, Some(chunk_sink)) {
             Ok(rec) => {
                 let hud = hud_inputs
@@ -388,7 +414,14 @@ impl Service {
                 "ok Streaming…".to_string()
             }
             Err(e) => {
-                let _ = self.streaming_tx.send(StreamingRequest::Finish { id });
+                match backend {
+                    EngineBackend::TinyasrStream => {
+                        let _ = self.tinyasr_tx.send(TinyAsrRequest::Finish { id });
+                    }
+                    _ => {
+                        let _ = self.streaming_tx.send(StreamingRequest::Finish { id });
+                    }
+                }
                 notify::error(&format!("Could not start recording: {e}"));
                 eprintln!("palique: could not start recording: {e}");
                 self.show_transient(TrayState::Error);
@@ -484,11 +517,16 @@ impl Service {
         }
         self.phase = Phase::Transcribing { id };
         self.set_tray(TrayState::Transcribing, None);
-        if self
-            .streaming_tx
-            .send(StreamingRequest::Finish { id })
-            .is_err()
-        {
+        let sent = match self.cfg.engine.backend {
+            EngineBackend::TinyasrStream => {
+                self.tinyasr_tx.send(TinyAsrRequest::Finish { id }).is_ok()
+            }
+            _ => self
+                .streaming_tx
+                .send(StreamingRequest::Finish { id })
+                .is_ok(),
+        };
+        if !sent {
             self.handle_streaming_finished(id, Err("the streaming engine is not available".into()));
         }
     }

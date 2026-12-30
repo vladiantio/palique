@@ -241,6 +241,7 @@ pub enum EngineBackend {
     Whisper,
     Nemotron,
     Tinyasr,
+    TinyasrStream,
 }
 
 impl EngineBackend {
@@ -249,6 +250,7 @@ impl EngineBackend {
             EngineBackend::Whisper => "Whisper",
             EngineBackend::Nemotron => "Nemotron",
             EngineBackend::Tinyasr => "TinyASR",
+            EngineBackend::TinyasrStream => "TinyASR Streaming",
         }
     }
 
@@ -257,7 +259,12 @@ impl EngineBackend {
             EngineBackend::Whisper => "whisper",
             EngineBackend::Nemotron => "nemotron",
             EngineBackend::Tinyasr => "tinyasr",
+            EngineBackend::TinyasrStream => "tinyasr-stream",
         }
+    }
+
+    pub fn is_tinyasr(self) -> bool {
+        matches!(self, EngineBackend::Tinyasr | EngineBackend::TinyasrStream)
     }
 }
 
@@ -270,8 +277,9 @@ where
         "whisper" => Ok(EngineBackend::Whisper),
         "nemotron" => Ok(EngineBackend::Nemotron),
         "tinyasr" => Ok(EngineBackend::Tinyasr),
+        "tinyasr-stream" => Ok(EngineBackend::TinyasrStream),
         _ => Err(serde::de::Error::custom(format!(
-            "invalid engine.backend {raw:?}; use \"whisper\", \"nemotron\", or \"tinyasr\""
+            "invalid engine.backend {raw:?}; use \"whisper\", \"nemotron\", \"tinyasr\", or \"tinyasr-stream\""
         ))),
     }
 }
@@ -287,6 +295,7 @@ pub struct Config {
     pub model: ModelConfig,
     pub engine: EngineConfig,
     pub streaming: StreamingConfig,
+    pub tinyasr: TinyasrConfig,
     pub delivery: DeliveryConfig,
     pub hud: HudConfig,
 }
@@ -329,6 +338,30 @@ impl Default for StreamingConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+pub struct TinyasrConfig {
+    /// Beam width of the full-context pass (1 = greedy, faster).
+    pub beam: usize,
+    /// Compute threads: 0 = all available cores, 1..=256 = fixed number.
+    pub threads: usize,
+    /// Save CPU in streaming sessions (`tinyasr-stream` only).
+    pub low_cpu: bool,
+    /// Words or phrases to bias recognition toward (names, jargon).
+    pub hotwords: Vec<String>,
+}
+
+impl Default for TinyasrConfig {
+    fn default() -> Self {
+        Self {
+            beam: 4,
+            threads: 0,
+            low_cpu: false,
+            hotwords: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct AudioConfig {
     /// PipeWire node name or id; empty = default microphone.
     pub device: String,
@@ -364,6 +397,7 @@ impl Default for Config {
             model: ModelConfig::default(),
             engine: EngineConfig::default(),
             streaming: StreamingConfig::default(),
+            tinyasr: TinyasrConfig::default(),
             delivery: DeliveryConfig::default(),
             hud: HudConfig::default(),
         }
@@ -417,7 +451,7 @@ impl Config {
         if self.language.trim().is_empty() {
             return Err("language cannot be empty (use \"auto\" for auto-detection)".into());
         }
-        if self.engine.backend == EngineBackend::Tinyasr {
+        if self.engine.backend.is_tinyasr() {
             self.tinyasr_pack()?;
         }
         let name = self.model.name.trim();
@@ -452,6 +486,21 @@ impl Config {
                 "streaming.endpoint_ms out of range (200–5000): {}",
                 self.streaming.endpoint_ms
             ));
+        }
+        if !(1..=8).contains(&self.tinyasr.beam) {
+            return Err(format!(
+                "tinyasr.beam out of range (1–8): {}",
+                self.tinyasr.beam
+            ));
+        }
+        if self.tinyasr.threads > 256 {
+            return Err(format!(
+                "tinyasr.threads out of range (0–256): {}",
+                self.tinyasr.threads
+            ));
+        }
+        if self.tinyasr.hotwords.iter().any(|h| h.trim().is_empty()) {
+            return Err("tinyasr.hotwords entries cannot be empty".into());
         }
         let hud = &self.hud;
         if !(120..=3840).contains(&hud.width) {
@@ -504,6 +553,16 @@ impl Config {
                 tinyasr_supported_languages()
             )
         })
+    }
+
+    /// Trimmed, non-empty TinyASR hotwords (validation rejects empty entries).
+    pub fn tinyasr_hotwords(&self) -> Vec<&str> {
+        self.tinyasr
+            .hotwords
+            .iter()
+            .map(|h| h.trim())
+            .filter(|h| !h.is_empty())
+            .collect()
     }
 
     /// Language as passed to whisper.cpp (`None` = auto-detect).
@@ -595,7 +654,8 @@ device = "auto"
 
 [engine]
 # Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
-# or "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto").
+# "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto"),
+# or "tinyasr-stream" (streaming, CPU only; needs a concrete language, not "auto").
 backend = "whisper"
 
 [streaming]
@@ -605,6 +665,17 @@ model = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
 chunk_ms = 320
 # Trailing silence in ms that finalizes an utterance while streaming.
 endpoint_ms = 800
+
+[tinyasr]
+# TinyASR batch and streaming options (CPU only; the model pack comes from language).
+# Beam width of the full-context pass (1 = greedy, faster; 4 = default; range 1–8).
+beam = 4
+# Compute threads: 0 = all available cores (range 0–256; 1 = single thread).
+threads = 0
+# Save CPU in streaming sessions (tinyasr-stream only).
+low_cpu = false
+# Words or phrases to bias recognition toward (names, jargon).
+hotwords = []
 
 [delivery]
 # Target of `palique toggle` with no options and of the left click in the tray:
@@ -971,6 +1042,10 @@ mod tests {
         );
         assert_eq!(cfg.streaming.chunk_ms, 320);
         assert_eq!(cfg.streaming.endpoint_ms, 800);
+        assert_eq!(cfg.tinyasr.beam, 4);
+        assert_eq!(cfg.tinyasr.threads, 0);
+        assert!(!cfg.tinyasr.low_cpu);
+        assert!(cfg.tinyasr.hotwords.is_empty());
         assert_eq!(cfg.delivery.default_target, Target::Cursor);
         assert!(cfg.hud.enabled);
         assert_eq!(cfg.hud.width, 320);
@@ -1097,29 +1172,83 @@ mod tests {
 
     #[test]
     fn validates_tinyasr_language() {
-        let mut cfg = Config::default();
-        cfg.engine.backend = EngineBackend::Tinyasr;
-        assert!(cfg.validate().is_ok());
-        assert_eq!(cfg.tinyasr_pack().as_deref(), Ok("en-es-it-pt"));
-        cfg.language = "es-MX".into();
-        assert!(cfg.validate().is_ok());
+        for backend in [EngineBackend::Tinyasr, EngineBackend::TinyasrStream] {
+            let mut cfg = Config::default();
+            cfg.engine.backend = backend;
+            assert!(cfg.validate().is_ok());
+            assert_eq!(cfg.tinyasr_pack().as_deref(), Ok("en-es-it-pt"));
+            cfg.language = "es-MX".into();
+            assert!(cfg.validate().is_ok());
 
-        cfg.language = "auto".into();
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("does not auto-detect"), "{err}");
-        cfg.language = "ca".into();
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("no TinyASR model pack"), "{err}");
+            cfg.language = "auto".into();
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains("does not auto-detect"), "{err}");
+            cfg.language = "ca".into();
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains("no TinyASR model pack"), "{err}");
 
-        cfg.engine.backend = EngineBackend::Whisper;
-        cfg.language = "auto".into();
-        assert!(cfg.validate().is_ok());
+            cfg.engine.backend = EngineBackend::Whisper;
+            cfg.language = "auto".into();
+            assert!(cfg.validate().is_ok());
+        }
 
         let parsed: Config =
             toml::from_str("[engine]\nbackend = \"tinyasr\"\n").expect("tinyasr backend");
         assert_eq!(parsed.engine.backend, EngineBackend::Tinyasr);
         assert_eq!(parsed.engine.backend.label(), "TinyASR");
         assert_eq!(parsed.engine.backend.as_str(), "tinyasr");
+        assert!(parsed.engine.backend.is_tinyasr());
+
+        let parsed: Config = toml::from_str("[engine]\nbackend = \"tinyasr-stream\"\n")
+            .expect("tinyasr-stream backend");
+        assert_eq!(parsed.engine.backend, EngineBackend::TinyasrStream);
+        assert_eq!(parsed.engine.backend.label(), "TinyASR Streaming");
+        assert_eq!(parsed.engine.backend.as_str(), "tinyasr-stream");
+        assert!(parsed.engine.backend.is_tinyasr());
+        assert!(!EngineBackend::Whisper.is_tinyasr());
+        assert!(!EngineBackend::Nemotron.is_tinyasr());
+    }
+
+    #[test]
+    fn validates_tinyasr_options() {
+        let mut cfg = Config::default();
+        assert!(cfg.validate().is_ok());
+        for beam in 1..=8 {
+            cfg.tinyasr.beam = beam;
+            assert!(cfg.validate().is_ok());
+        }
+        cfg.tinyasr.beam = 0;
+        assert!(cfg.validate().unwrap_err().contains("tinyasr.beam"));
+        cfg.tinyasr.beam = 9;
+        assert!(cfg.validate().unwrap_err().contains("tinyasr.beam"));
+        cfg.tinyasr.beam = 4;
+
+        for threads in [0usize, 1, 256] {
+            cfg.tinyasr.threads = threads;
+            assert!(cfg.validate().is_ok());
+        }
+        cfg.tinyasr.threads = 257;
+        assert!(cfg.validate().unwrap_err().contains("tinyasr.threads"));
+        cfg.tinyasr.threads = 0;
+
+        cfg.tinyasr.hotwords = vec!["Palique".into(), "  Wayland  ".into()];
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.tinyasr_hotwords(), vec!["Palique", "Wayland"]);
+        cfg.tinyasr.low_cpu = true;
+        assert!(cfg.validate().is_ok());
+
+        cfg.tinyasr.hotwords = vec!["Palique".into(), "   ".into()];
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("tinyasr.hotwords"), "{err}");
+
+        let parsed: Config = toml::from_str(
+            "[tinyasr]\nbeam = 2\nthreads = 4\nlow_cpu = true\nhotwords = [\"Palique\"]\n",
+        )
+        .expect("tinyasr options");
+        assert_eq!(parsed.tinyasr.beam, 2);
+        assert_eq!(parsed.tinyasr.threads, 4);
+        assert!(parsed.tinyasr.low_cpu);
+        assert_eq!(parsed.tinyasr_hotwords(), vec!["Palique"]);
     }
 
     #[test]
