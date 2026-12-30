@@ -372,6 +372,7 @@ cargo build --release --features cuda   # requires CMAKE_CUDA_ARCHITECTURES and 
 cargo build --release                   # CPU only
 cargo test                              # unit tests
 python3 tools/gen_icons.py              # regenerate icons and beeps in assets/
+python3 tools/gen_third_party_licenses.py  # regenerate THIRD_PARTY_LICENSES.md
 ```
 
 - For tests without tray: `PALIQUE_NO_TRAY=1 palique service run`.
@@ -397,3 +398,9 @@ This also removes the NeMo-Speech.cpp runtime and the downloaded models.
 
 And remove the blocks between `// >>> palique` and `// <<< palique` from
 `~/.config/niri/cfg/keybinds.kdl` and `autostart.kdl` (or restore the `.bak` files).
+
+## License
+
+Palique is licensed under the [MIT License](LICENSE). Third-party components,
+models, and tools are listed in
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

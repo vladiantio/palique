@@ -16,6 +16,7 @@ Palique: local voice dictation (Wayland) with Whisper on GPU/CPU, a tray icon, a
 - **Lightweight**: no GTK, Python, or heavy runtimes. Capture with `pw-record`, clipboard with `wl-copy`, notifications with `notify-send`, model download with `curl`. New dependencies only if they make up for their weight.
 - **User's niri config**: do not edit `~/.config/niri` unless asked; only `./install.sh` without `--no-niri` does it (idempotent, `.bak`, and `niri validate`).
 - **Duplicated config template**: `DEFAULT_CONFIG_TOML` in `src/config.rs` and the heredoc in `install.sh` must match (there is a test for the Rust one).
+- **Third-party licenses**: regenerate `THIRD_PARTY_LICENSES.md` with `python3 tools/gen_third_party_licenses.py` after changing dependencies, `vendor/`, or `protocols/` (canonical texts live in `tools/licenses/`).
 - **Icons and beeps**: edit in `tools/gen_icons.py` and regenerate with `python3 tools/gen_icons.py`; do not touch `assets/` by hand.
 - **Injector (`src/inject.rs`)**: the temporary keymap must be opened read+write (the compositor `mmap`s it with `PROT_READ`); if insertion fails, copy to the clipboard.
 
