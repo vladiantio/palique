@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub const APP: &str = "palique";
 pub const MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
-pub const STREAMING_MODEL_BASE_URL: &str =
+pub const NEMOTRON_MODEL_BASE_URL: &str =
     "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/main";
 pub const TINYASR_MODEL_BASE_URL: &str =
     "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main";
@@ -120,7 +120,6 @@ impl HudPosition {
         }
     }
 
-    #[cfg(test)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::TopLeft => "top-left",
@@ -225,13 +224,23 @@ where
     })
 }
 
-/// Inference device for Whisper and the streaming backend.
+/// Inference device for Whisper and Nemotron (ignored by TinyASR, CPU only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelDevice {
     Auto,
     Cuda,
     Cpu,
+}
+
+impl ModelDevice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelDevice::Auto => "auto",
+            ModelDevice::Cuda => "cuda",
+            ModelDevice::Cpu => "cpu",
+        }
+    }
 }
 
 /// Transcription backend.
@@ -292,9 +301,9 @@ pub struct Config {
     /// Append a trailing space to the delivered transcription.
     pub trailing_space: bool,
     pub audio: AudioConfig,
-    pub model: ModelConfig,
     pub engine: EngineConfig,
-    pub streaming: StreamingConfig,
+    pub whisper: WhisperConfig,
+    pub nemotron: NemotronConfig,
     pub tinyasr: TinyasrConfig,
     pub delivery: DeliveryConfig,
     pub hud: HudConfig,
@@ -305,11 +314,22 @@ pub struct Config {
 pub struct EngineConfig {
     #[serde(deserialize_with = "deserialize_engine_backend")]
     pub backend: EngineBackend,
+    /// Seconds of inactivity before releasing the model (0 = never release).
+    pub idle_unload_secs: u64,
+    /// Inference device: "auto", "cuda", or "cpu" (ignored by TinyASR).
+    pub device: ModelDevice,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
-pub struct StreamingConfig {
+pub struct WhisperConfig {
+    /// Model name in ggerganov/whisper.cpp (`ggml-<name>.bin`).
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct NemotronConfig {
     /// GGUF file for the streaming model (downloaded to the models folder).
     pub model: String,
     /// Streaming latency in ms: 80, 160, 320, 560, or 1120.
@@ -322,11 +342,21 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             backend: EngineBackend::Whisper,
+            idle_unload_secs: 120,
+            device: ModelDevice::Auto,
         }
     }
 }
 
-impl Default for StreamingConfig {
+impl Default for WhisperConfig {
+    fn default() -> Self {
+        Self {
+            model: "large-v3-turbo-q5_0".into(),
+        }
+    }
+}
+
+impl Default for NemotronConfig {
     fn default() -> Self {
         Self {
             model: "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf".into(),
@@ -373,16 +403,6 @@ pub struct AudioConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
-pub struct ModelConfig {
-    /// Model name in ggerganov/whisper.cpp (`ggml-<name>.bin`).
-    pub name: String,
-    /// Seconds of inactivity before releasing the model (0 = never release).
-    pub idle_unload_secs: u64,
-    pub device: ModelDevice,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
 pub struct DeliveryConfig {
     #[serde(deserialize_with = "deserialize_target")]
     pub default_target: Target,
@@ -394,9 +414,9 @@ impl Default for Config {
             language: "es".into(),
             trailing_space: false,
             audio: AudioConfig::default(),
-            model: ModelConfig::default(),
             engine: EngineConfig::default(),
-            streaming: StreamingConfig::default(),
+            whisper: WhisperConfig::default(),
+            nemotron: NemotronConfig::default(),
             tinyasr: TinyasrConfig::default(),
             delivery: DeliveryConfig::default(),
             hud: HudConfig::default(),
@@ -414,16 +434,6 @@ impl Default for AudioConfig {
     }
 }
 
-impl Default for ModelConfig {
-    fn default() -> Self {
-        Self {
-            name: "large-v3-turbo-q5_0".into(),
-            idle_unload_secs: 120,
-            device: ModelDevice::Auto,
-        }
-    }
-}
-
 impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
@@ -434,16 +444,47 @@ impl Default for DeliveryConfig {
 
 impl Config {
     /// Loads `~/.config/palique/config.toml`; if it does not exist, uses the default values.
+    /// Legacy configurations (`[model]`, `[streaming]`) are migrated and rewritten.
     pub fn load() -> Result<Self, String> {
-        let path = config_path();
+        Self::load_from_path(&config_path())
+    }
+
+    fn load_from_path(path: &Path) -> Result<Self, String> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(&path)
+        let raw = fs::read_to_string(path)
             .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-        let cfg: Config = toml::from_str(&raw)
+        let doc: toml::Value = toml::from_str(&raw)
+            .map_err(|e| format!("invalid configuration in {}: {e}", path.display()))?;
+        if !has_legacy_layout(&doc) {
+            let cfg: Config = toml::from_str(&raw)
+                .map_err(|e| format!("invalid configuration in {}: {e}", path.display()))?;
+            cfg.validate()?;
+            return Ok(cfg);
+        }
+        let mut migrated = doc;
+        migrate_legacy_layout(&mut migrated);
+        let cfg: Config = migrated
+            .try_into()
             .map_err(|e| format!("invalid configuration in {}: {e}", path.display()))?;
         cfg.validate()?;
+        let rendered = render_config(&cfg);
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(".bak");
+        let backup = PathBuf::from(backup);
+        fs::write(&backup, &raw).map_err(|e| {
+            format!(
+                "could not back up {} to {}: {e}",
+                path.display(),
+                backup.display()
+            )
+        })?;
+        write_config_atomic(path, &rendered)?;
+        eprintln!(
+            "palique: migrated configuration to the per-backend layout (backup at {})",
+            backup.display()
+        );
         Ok(cfg)
     }
 
@@ -454,37 +495,37 @@ impl Config {
         if self.engine.backend.is_tinyasr() {
             self.tinyasr_pack()?;
         }
-        let name = self.model.name.trim();
+        let name = self.whisper.model.trim();
         if name.is_empty()
             || name.contains('/')
             || name.contains('\\')
             || name.contains("..")
             || name.contains('\0')
         {
-            return Err(format!("invalid model.name: {:?}", self.model.name));
+            return Err(format!("invalid whisper.model: {:?}", self.whisper.model));
         }
-        let streaming_name = self.streaming.model.trim();
-        if streaming_name.is_empty()
-            || streaming_name.contains('/')
-            || streaming_name.contains('\\')
-            || streaming_name.contains("..")
-            || streaming_name.contains('\0')
+        let nemotron_name = self.nemotron.model.trim();
+        if nemotron_name.is_empty()
+            || nemotron_name.contains('/')
+            || nemotron_name.contains('\\')
+            || nemotron_name.contains("..")
+            || nemotron_name.contains('\0')
         {
             return Err(format!(
-                "invalid streaming.model: {:?}",
-                self.streaming.model
+                "invalid nemotron.model: {:?}",
+                self.nemotron.model
             ));
         }
-        if !matches!(self.streaming.chunk_ms, 80 | 160 | 320 | 560 | 1120) {
+        if !matches!(self.nemotron.chunk_ms, 80 | 160 | 320 | 560 | 1120) {
             return Err(format!(
-                "streaming.chunk_ms must be 80, 160, 320, 560, or 1120: {}",
-                self.streaming.chunk_ms
+                "nemotron.chunk_ms must be 80, 160, 320, 560, or 1120: {}",
+                self.nemotron.chunk_ms
             ));
         }
-        if !(200..=5000).contains(&self.streaming.endpoint_ms) {
+        if !(200..=5000).contains(&self.nemotron.endpoint_ms) {
             return Err(format!(
-                "streaming.endpoint_ms out of range (200–5000): {}",
-                self.streaming.endpoint_ms
+                "nemotron.endpoint_ms out of range (200–5000): {}",
+                self.nemotron.endpoint_ms
             ));
         }
         if !(1..=8).contains(&self.tinyasr.beam) {
@@ -542,7 +583,7 @@ impl Config {
         let lang = self.language.trim();
         if lang.eq_ignore_ascii_case("auto") {
             return Err(
-                "engine.backend = \"tinyasr\" needs a concrete language (tinyasr does not auto-detect); set language to a supported code such as \"es\""
+                "the TinyASR backend needs a concrete language (tinyasr does not auto-detect); set language to a supported code such as \"es\""
                     .into(),
             );
         }
@@ -575,8 +616,8 @@ impl Config {
         }
     }
 
-    /// Language prompt as passed to the streaming model (`None` = auto-detect).
-    pub fn streaming_language_opt(&self) -> Option<String> {
+    /// Language prompt as passed to the Nemotron model (`None` = auto-detect).
+    pub fn nemotron_language_opt(&self) -> Option<String> {
         let lang = self.language.trim();
         if lang.eq_ignore_ascii_case("auto") {
             return None;
@@ -627,6 +668,221 @@ impl Config {
     }
 }
 
+fn has_legacy_layout(doc: &toml::Value) -> bool {
+    let Some(table) = doc.as_table() else {
+        return false;
+    };
+    table.get("model").is_some_and(toml::Value::is_table)
+        || table.get("streaming").is_some_and(toml::Value::is_table)
+}
+
+fn set_if_absent(root: &mut toml::Table, section: &str, key: &str, value: toml::Value) {
+    match root.get_mut(section) {
+        Some(toml::Value::Table(table)) => {
+            if !table.contains_key(key) {
+                table.insert(key.to_string(), value);
+            }
+        }
+        Some(_) => {}
+        None => {
+            let mut table = toml::Table::new();
+            table.insert(key.to_string(), value);
+            root.insert(section.to_string(), toml::Value::Table(table));
+        }
+    }
+}
+
+/// Moves legacy `[model]` and `[streaming]` values into the per-backend layout.
+/// Values already present in the new sections take precedence.
+fn migrate_legacy_layout(doc: &mut toml::Value) {
+    let Some(root) = doc.as_table_mut() else {
+        return;
+    };
+    let model = match root.remove("model") {
+        Some(toml::Value::Table(table)) => Some(table),
+        Some(other) => {
+            root.insert("model".into(), other);
+            None
+        }
+        None => None,
+    };
+    let streaming = match root.remove("streaming") {
+        Some(toml::Value::Table(table)) => Some(table),
+        Some(other) => {
+            root.insert("streaming".into(), other);
+            None
+        }
+        None => None,
+    };
+    if let Some(model) = model {
+        if let Some(value) = model.get("name") {
+            set_if_absent(root, "whisper", "model", value.clone());
+        }
+        if let Some(value) = model.get("idle_unload_secs") {
+            set_if_absent(root, "engine", "idle_unload_secs", value.clone());
+        }
+        if let Some(value) = model.get("device") {
+            set_if_absent(root, "engine", "device", value.clone());
+        }
+    }
+    if let Some(streaming) = streaming {
+        for key in ["model", "chunk_ms", "endpoint_ms"] {
+            if let Some(value) = streaming.get(key) {
+                set_if_absent(root, "nemotron", key, value.clone());
+            }
+        }
+    }
+}
+
+fn write_config_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    fs::write(&tmp, content)
+        .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not replace {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn toml_string(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_string_list(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|value| toml_string(value)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Renders the canonical commented config file with the values from `cfg`.
+fn render_config(cfg: &Config) -> String {
+    format!(
+        r##"# Palique configuration
+
+# Transcription language: "es", "en", ... or "auto" to detect it.
+language = {}
+
+# Add a trailing space to every delivered transcription.
+trailing_space = {}
+
+[audio]
+# Microphone PipeWire node name or id; empty = system default microphone.
+device = {}
+# Safety cap per dictation, in seconds (0 = no cap).
+max_duration_secs = {}
+# Short beep when starting and stopping recording.
+beep = {}
+
+[engine]
+# Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
+# "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto"),
+# or "tinyasr-stream" (streaming, CPU only; needs a concrete language, not "auto").
+backend = {}
+# Seconds of inactivity after which the model is released from GPU/RAM (0 = never release).
+idle_unload_secs = {}
+# Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
+# Ignored by the TinyASR backends (CPU only).
+device = {}
+
+[whisper]
+# Whisper model from https://huggingface.co/ggerganov/whisper.cpp (ggml-<name>.bin file).
+model = {}
+
+[nemotron]
+# Nemotron 3.5 ASR Streaming model (GGUF from Hugging Face).
+model = {}
+# Streaming latency in ms: 80, 160, 320, 560, or 1120.
+chunk_ms = {}
+# Trailing silence in ms that finalizes an utterance while streaming.
+endpoint_ms = {}
+
+[tinyasr]
+# TinyASR batch and streaming options (CPU only; the model pack comes from language).
+# Beam width of the full-context pass (1 = greedy, faster; 4 = default; range 1–8).
+beam = {}
+# Compute threads: 0 = all available cores (range 0–256; 1 = single thread).
+threads = {}
+# Save CPU in streaming sessions (tinyasr-stream only).
+low_cpu = {}
+# Words or phrases to bias recognition toward (names, jargon).
+hotwords = {}
+
+[delivery]
+# Target of `palique toggle` with no options and of the left click in the tray:
+# "cursor" or "clipboard".
+default_target = {}
+
+[hud]
+# Show the real-time waveform HUD during recording.
+enabled = {}
+# Size in logical pixels (width 120–3840, height 24–512).
+width = {}
+height = {}
+# Position: top-left, top-center, top-right, center-left, center,
+# center-right, bottom-left, bottom-center, or bottom-right ("center" ignores margin).
+position = {}
+# Margin in logical pixels from anchored edges (0–1000).
+margin = {}
+# Number of waveform bars (8–128).
+bars = {}
+# Monitor to show it on: empty = all; or exact output name (e.g. "DP-1").
+monitor = {}
+# Hexadecimal colors #RRGGBB and background opacity (0.0–1.0).
+bar_color = {}
+background_color = {}
+background_opacity = {}
+"##,
+        toml_string(&cfg.language),
+        cfg.trailing_space,
+        toml_string(&cfg.audio.device),
+        cfg.audio.max_duration_secs,
+        cfg.audio.beep,
+        toml_string(cfg.engine.backend.as_str()),
+        cfg.engine.idle_unload_secs,
+        toml_string(cfg.engine.device.as_str()),
+        toml_string(&cfg.whisper.model),
+        toml_string(&cfg.nemotron.model),
+        cfg.nemotron.chunk_ms,
+        cfg.nemotron.endpoint_ms,
+        cfg.tinyasr.beam,
+        cfg.tinyasr.threads,
+        cfg.tinyasr.low_cpu,
+        toml_string_list(&cfg.tinyasr.hotwords),
+        toml_string(cfg.delivery.default_target.as_str()),
+        cfg.hud.enabled,
+        cfg.hud.width,
+        cfg.hud.height,
+        toml_string(cfg.hud.position.as_str()),
+        cfg.hud.margin,
+        cfg.hud.bars,
+        toml_string(&cfg.hud.monitor),
+        toml_string(&cfg.hud.bar_color),
+        toml_string(&cfg.hud.background_color),
+        cfg.hud.background_opacity,
+    )
+}
+
 /// Commented template written on first installation.
 pub const DEFAULT_CONFIG_TOML: &str = r##"# Palique configuration
 
@@ -644,21 +900,22 @@ max_duration_secs = 300
 # Short beep when starting and stopping recording.
 beep = false
 
-[model]
-# Whisper model from https://huggingface.co/ggerganov/whisper.cpp (ggml-<name>.bin file).
-name = "large-v3-turbo-q5_0"
-# Seconds of inactivity after which the model is released from GPU/RAM (0 = never release).
-idle_unload_secs = 120
-# Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
-device = "auto"
-
 [engine]
 # Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
 # "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto"),
 # or "tinyasr-stream" (streaming, CPU only; needs a concrete language, not "auto").
 backend = "whisper"
+# Seconds of inactivity after which the model is released from GPU/RAM (0 = never release).
+idle_unload_secs = 120
+# Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
+# Ignored by the TinyASR backends (CPU only).
+device = "auto"
 
-[streaming]
+[whisper]
+# Whisper model from https://huggingface.co/ggerganov/whisper.cpp (ggml-<name>.bin file).
+model = "large-v3-turbo-q5_0"
+
+[nemotron]
 # Nemotron 3.5 ASR Streaming model (GGUF from Hugging Face).
 model = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
 # Streaming latency in ms: 80, 160, 320, 560, or 1120.
@@ -743,12 +1000,12 @@ pub fn model_url(name: &str) -> String {
     format!("{MODEL_BASE_URL}/ggml-{}.bin", name.trim())
 }
 
-pub fn streaming_model_path(name: &str) -> PathBuf {
+pub fn nemotron_model_path(name: &str) -> PathBuf {
     models_dir().join(name.trim())
 }
 
-pub fn streaming_model_url(name: &str) -> String {
-    format!("{STREAMING_MODEL_BASE_URL}/{}", name.trim())
+pub fn nemotron_model_url(name: &str) -> String {
+    format!("{NEMOTRON_MODEL_BASE_URL}/{}", name.trim())
 }
 
 /// TinyASR pack that covers `language` (first pack listed for shared languages).
@@ -1032,16 +1289,16 @@ mod tests {
         assert_eq!(cfg.audio.device, "");
         assert_eq!(cfg.audio.max_duration_secs, 300);
         assert!(!cfg.audio.beep);
-        assert_eq!(cfg.model.name, "large-v3-turbo-q5_0");
-        assert_eq!(cfg.model.idle_unload_secs, 120);
-        assert_eq!(cfg.model.device, ModelDevice::Auto);
         assert_eq!(cfg.engine.backend, EngineBackend::Whisper);
+        assert_eq!(cfg.engine.idle_unload_secs, 120);
+        assert_eq!(cfg.engine.device, ModelDevice::Auto);
+        assert_eq!(cfg.whisper.model, "large-v3-turbo-q5_0");
         assert_eq!(
-            cfg.streaming.model,
+            cfg.nemotron.model,
             "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
         );
-        assert_eq!(cfg.streaming.chunk_ms, 320);
-        assert_eq!(cfg.streaming.endpoint_ms, 800);
+        assert_eq!(cfg.nemotron.chunk_ms, 320);
+        assert_eq!(cfg.nemotron.endpoint_ms, 800);
         assert_eq!(cfg.tinyasr.beam, 4);
         assert_eq!(cfg.tinyasr.threads, 0);
         assert!(!cfg.tinyasr.low_cpu);
@@ -1131,15 +1388,15 @@ mod tests {
     }
 
     #[test]
-    fn streaming_language_maps_to_locale() {
+    fn nemotron_language_maps_to_locale() {
         let mut cfg = Config::default();
-        assert_eq!(cfg.streaming_language_opt().as_deref(), Some("es-ES"));
+        assert_eq!(cfg.nemotron_language_opt().as_deref(), Some("es-ES"));
         cfg.language = "en".into();
-        assert_eq!(cfg.streaming_language_opt().as_deref(), Some("en-US"));
+        assert_eq!(cfg.nemotron_language_opt().as_deref(), Some("en-US"));
         cfg.language = "es-MX".into();
-        assert_eq!(cfg.streaming_language_opt().as_deref(), Some("es-MX"));
+        assert_eq!(cfg.nemotron_language_opt().as_deref(), Some("es-MX"));
         cfg.language = "auto".into();
-        assert_eq!(cfg.streaming_language_opt(), None);
+        assert_eq!(cfg.nemotron_language_opt(), None);
     }
 
     #[test]
@@ -1252,39 +1509,49 @@ mod tests {
     }
 
     #[test]
-    fn validates_engine_and_streaming_settings() {
+    fn validates_engine_and_nemotron_settings() {
         let mut cfg = Config::default();
         cfg.engine.backend = EngineBackend::Nemotron;
         assert!(cfg.validate().is_ok());
         assert!(toml::from_str::<Config>("[engine]\nbackend = \"other\"\n").is_err());
         for chunk in [80, 160, 320, 560, 1120] {
-            cfg.streaming.chunk_ms = chunk;
+            cfg.nemotron.chunk_ms = chunk;
             assert!(cfg.validate().is_ok());
         }
-        cfg.streaming.chunk_ms = 240;
+        cfg.nemotron.chunk_ms = 240;
         assert!(cfg.validate().is_err());
-        cfg.streaming.chunk_ms = 320;
-        cfg.streaming.endpoint_ms = 100;
+        cfg.nemotron.chunk_ms = 320;
+        cfg.nemotron.endpoint_ms = 100;
         assert!(cfg.validate().is_err());
-        cfg.streaming.endpoint_ms = 800;
-        cfg.streaming.model = "../evil.gguf".into();
+        cfg.nemotron.endpoint_ms = 800;
+        cfg.nemotron.model = "../evil.gguf".into();
         assert!(cfg.validate().is_err());
+        cfg.nemotron.model = "ok.gguf".into();
+        cfg.engine.device = ModelDevice::Cpu;
+        assert!(cfg.validate().is_ok());
+
+        let parsed: Config =
+            toml::from_str("[engine]\nbackend = \"whisper\"\nidle_unload_secs = 30\ndevice = \"cuda\"\n[whisper]\nmodel = \"small-q5_1\"\n")
+                .expect("new layout");
+        assert_eq!(parsed.engine.idle_unload_secs, 30);
+        assert_eq!(parsed.engine.device, ModelDevice::Cuda);
+        assert_eq!(parsed.whisper.model, "small-q5_1");
     }
 
     #[test]
     fn rejects_traversal_in_model_name() {
         let mut cfg = Config::default();
-        cfg.model.name = "../secret".into();
+        cfg.whisper.model = "../secret".into();
         assert!(cfg.validate().is_err());
     }
 
     #[test]
     fn patches_engine_backend_preserving_the_rest() {
-        let source = "# top comment\nlanguage = \"es\"\n\n[engine] # backend\n# keep this\nbackend = \"whisper\" # inline comment\n\n[streaming]\nmodel = \"x.gguf\"\n";
+        let source = "# top comment\nlanguage = \"es\"\n\n[engine] # backend\n# keep this\nbackend = \"whisper\" # inline comment\n\n[nemotron]\nmodel = \"x.gguf\"\n";
         let patched = patch_engine_backend(source, EngineBackend::Nemotron);
         assert_eq!(
             patched,
-            "# top comment\nlanguage = \"es\"\n\n[engine] # backend\n# keep this\nbackend = \"nemotron\" # inline comment\n\n[streaming]\nmodel = \"x.gguf\"\n"
+            "# top comment\nlanguage = \"es\"\n\n[engine] # backend\n# keep this\nbackend = \"nemotron\" # inline comment\n\n[nemotron]\nmodel = \"x.gguf\"\n"
         );
         let cfg: Config = toml::from_str(&patched).expect("valid patched config");
         assert_eq!(cfg.engine.backend, EngineBackend::Nemotron);
@@ -1292,14 +1559,14 @@ mod tests {
 
     #[test]
     fn patches_engine_backend_inserting_missing_key_or_section() {
-        let without_key = "[engine]\n# no backend yet\n\n[streaming]\nmodel = \"x.gguf\"\n";
+        let without_key = "[engine]\n# no backend yet\n\n[nemotron]\nmodel = \"x.gguf\"\n";
         let patched = patch_engine_backend(without_key, EngineBackend::Nemotron);
         assert_eq!(
             patched,
-            "[engine]\nbackend = \"nemotron\"\n# no backend yet\n\n[streaming]\nmodel = \"x.gguf\"\n"
+            "[engine]\nbackend = \"nemotron\"\n# no backend yet\n\n[nemotron]\nmodel = \"x.gguf\"\n"
         );
 
-        let without_section = "language = \"es\"\n\n[streaming]\nmodel = \"x.gguf\"\n";
+        let without_section = "language = \"es\"\n\n[nemotron]\nmodel = \"x.gguf\"\n";
         let patched = patch_engine_backend(without_section, EngineBackend::Nemotron);
         assert!(patched.starts_with(without_section));
         assert!(patched.ends_with("\n[engine]\nbackend = \"nemotron\"\n"));
@@ -1313,5 +1580,183 @@ mod tests {
         let cfg: Config = toml::from_str(&patched).expect("valid patched template");
         assert_eq!(cfg.engine.backend, EngineBackend::Nemotron);
         assert!(patched.contains("# Transcription backend:"));
+    }
+
+    #[test]
+    fn rendered_default_config_matches_template() {
+        assert_eq!(render_config(&Config::default()), DEFAULT_CONFIG_TOML);
+    }
+
+    #[test]
+    fn renders_escaped_strings_that_parse_back() {
+        let mut cfg = Config::default();
+        cfg.tinyasr.hotwords = vec!["a\"b\\c".into(), "line\nbreak".into()];
+        cfg.hud.monitor = "out\"1".into();
+        let rendered = render_config(&cfg);
+        let parsed: Config = toml::from_str(&rendered).expect("parse rendered");
+        assert_eq!(parsed.tinyasr.hotwords, cfg.tinyasr.hotwords);
+        assert_eq!(parsed.hud.monitor, cfg.hud.monitor);
+    }
+
+    fn temp_config_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "palique-config-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("config.toml")
+    }
+
+    fn cleanup_config(path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_config_and_rewrites_canonical_file() {
+        let path = temp_config_path("migrate");
+        let original = r##"# old Spanish config
+language = "en"
+trailing_space = true
+
+[audio]
+device = "mic"
+max_duration_secs = 60
+beep = true
+
+[model]
+name = "small-q5_1"
+idle_unload_secs = 30
+device = "cpu"
+
+[delivery]
+default_target = "clipboard"
+
+[hud]
+enabled = false
+width = 400
+height = 80
+position = "top-left"
+margin = 10
+bars = 20
+monitor = "DP-1"
+bar_color = "#FFFFFF"
+background_color = "#111111"
+background_opacity = 0.5
+
+[engine]
+backend = "nemotron"
+
+[streaming]
+model = "custom.gguf"
+chunk_ms = 560
+endpoint_ms = 1200
+
+[tinyasr]
+beam = 8
+threads = 3
+low_cpu = true
+hotwords = ["Palique", "Wayland"]
+"##;
+        fs::write(&path, original).expect("write original");
+        let cfg = Config::load_from_path(&path).expect("migrates");
+        assert_eq!(cfg.language, "en");
+        assert!(cfg.trailing_space);
+        assert_eq!(cfg.audio.device, "mic");
+        assert_eq!(cfg.audio.max_duration_secs, 60);
+        assert!(cfg.audio.beep);
+        assert_eq!(cfg.engine.backend, EngineBackend::Nemotron);
+        assert_eq!(cfg.engine.idle_unload_secs, 30);
+        assert_eq!(cfg.engine.device, ModelDevice::Cpu);
+        assert_eq!(cfg.whisper.model, "small-q5_1");
+        assert_eq!(cfg.nemotron.model, "custom.gguf");
+        assert_eq!(cfg.nemotron.chunk_ms, 560);
+        assert_eq!(cfg.nemotron.endpoint_ms, 1200);
+        assert_eq!(cfg.tinyasr.beam, 8);
+        assert_eq!(cfg.tinyasr.threads, 3);
+        assert!(cfg.tinyasr.low_cpu);
+        assert_eq!(cfg.tinyasr.hotwords, vec!["Palique", "Wayland"]);
+        assert_eq!(cfg.delivery.default_target, Target::Clipboard);
+        assert!(!cfg.hud.enabled);
+        assert_eq!(cfg.hud.width, 400);
+        assert_eq!(cfg.hud.height, 80);
+        assert_eq!(cfg.hud.position, HudPosition::TopLeft);
+        assert_eq!(cfg.hud.margin, 10);
+        assert_eq!(cfg.hud.bars, 20);
+        assert_eq!(cfg.hud.monitor, "DP-1");
+        assert_eq!(cfg.hud.bar_color, "#FFFFFF");
+        assert_eq!(cfg.hud.background_color, "#111111");
+        assert!((cfg.hud.background_opacity - 0.5).abs() < 1e-6);
+
+        let backup = path.with_file_name("config.toml.bak");
+        assert_eq!(fs::read_to_string(&backup).expect("backup"), original);
+        let rewritten = fs::read_to_string(&path).expect("rewritten");
+        assert_eq!(rewritten, render_config(&cfg));
+        assert!(!rewritten.contains("[model]"));
+        assert!(!rewritten.contains("[streaming]"));
+        assert!(!rewritten.contains("old Spanish config"));
+
+        let reloaded = Config::load_from_path(&path).expect("reload");
+        assert_eq!(reloaded.whisper.model, "small-q5_1");
+        assert_eq!(reloaded.engine.device, ModelDevice::Cpu);
+        assert_eq!(reloaded.nemotron.chunk_ms, 560);
+        assert_eq!(reloaded.hud.bar_color, "#FFFFFF");
+        cleanup_config(&path);
+    }
+
+    #[test]
+    fn migration_prefers_new_sections_over_legacy_values() {
+        let path = temp_config_path("mixed");
+        let original = r##"[engine]
+backend = "whisper"
+idle_unload_secs = 5
+device = "cpu"
+
+[whisper]
+model = "new-model"
+
+[model]
+name = "old-model"
+idle_unload_secs = 99
+device = "cuda"
+
+[streaming]
+model = "old.gguf"
+chunk_ms = 560
+"##;
+        fs::write(&path, original).expect("write original");
+        let cfg = Config::load_from_path(&path).expect("migrates mixed");
+        assert_eq!(cfg.whisper.model, "new-model");
+        assert_eq!(cfg.engine.idle_unload_secs, 5);
+        assert_eq!(cfg.engine.device, ModelDevice::Cpu);
+        assert_eq!(cfg.nemotron.model, "old.gguf");
+        assert_eq!(cfg.nemotron.chunk_ms, 560);
+        cleanup_config(&path);
+    }
+
+    #[test]
+    fn invalid_legacy_config_is_not_rewritten() {
+        let path = temp_config_path("invalid");
+        let original = "[streaming]\nchunk_ms = 240\n";
+        fs::write(&path, original).expect("write original");
+        let err = Config::load_from_path(&path).expect_err("must reject");
+        assert!(err.contains("nemotron.chunk_ms"), "{err}");
+        assert_eq!(fs::read_to_string(&path).expect("original intact"), original);
+        assert!(!path.with_file_name("config.toml.bak").exists());
+        cleanup_config(&path);
+    }
+
+    #[test]
+    fn current_layout_is_not_rewritten() {
+        let path = temp_config_path("current");
+        let original = "# custom comments\n[engine]\nbackend = \"whisper\"\n";
+        fs::write(&path, original).expect("write original");
+        let cfg = Config::load_from_path(&path).expect("loads");
+        assert_eq!(cfg.engine.backend, EngineBackend::Whisper);
+        assert_eq!(fs::read_to_string(&path).expect("unchanged"), original);
+        assert!(!path.with_file_name("config.toml.bak").exists());
+        cleanup_config(&path);
     }
 }

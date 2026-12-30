@@ -43,7 +43,7 @@ pub fn spawn_engine(
 }
 
 fn engine_loop(cfg: Config, rx: Receiver<StreamingRequest>, event_tx: Sender<Event>) {
-    let idle = Duration::from_secs(cfg.model.idle_unload_secs);
+    let idle = Duration::from_secs(cfg.engine.idle_unload_secs);
     let mut model: Option<Loaded> = None;
     let mut active: Option<ActiveSession> = None;
 
@@ -60,7 +60,7 @@ fn engine_loop(cfg: Config, rx: Receiver<StreamingRequest>, event_tx: Sender<Eve
                     if model.take().is_some() {
                         eprintln!(
                             "palique: streaming model released after {} s of inactivity",
-                            cfg.model.idle_unload_secs
+                            cfg.engine.idle_unload_secs
                         );
                     }
                     None
@@ -86,7 +86,7 @@ fn engine_loop(cfg: Config, rx: Receiver<StreamingRequest>, event_tx: Sender<Eve
                 let loaded = model.as_ref().expect("model loaded");
                 match loaded
                     .recognizer
-                    .create_stream(language.as_deref(), cfg.streaming.endpoint_ms)
+                    .create_stream(language.as_deref(), cfg.nemotron.endpoint_ms)
                 {
                     Ok(stream) => {
                         active = Some(ActiveSession {
@@ -158,28 +158,28 @@ fn ensure_model(cfg: &Config, slot: &mut Option<Loaded>) -> Result<(), String> {
     if slot.is_some() {
         return Ok(());
     }
-    let path = download::ensure_streaming_model(&cfg.streaming.model, true)?;
+    let path = download::ensure_streaming_model(&cfg.nemotron.model, true)?;
     let attempt = |gpu: i32| -> Result<NemoRecognizer, String> {
         NemoRecognizer::load(
             &path,
             gpu,
-            cfg.streaming.chunk_ms,
-            cfg.streaming.endpoint_ms,
+            cfg.nemotron.chunk_ms,
+            cfg.nemotron.endpoint_ms,
         )
     };
-    let try_gpu = matches!(cfg.model.device, ModelDevice::Auto | ModelDevice::Cuda);
+    let try_gpu = matches!(cfg.engine.device, ModelDevice::Auto | ModelDevice::Cuda);
     let recognizer = if try_gpu {
         match attempt(0) {
             Ok(rec) => {
                 eprintln!(
                     "palique: streaming model {} loaded (GPU, NeMo-Speech.cpp {})",
-                    cfg.streaming.model,
+                    cfg.nemotron.model,
                     rec.version()
                 );
                 rec
             }
             Err(first) => {
-                if cfg.model.device == ModelDevice::Auto {
+                if cfg.engine.device == ModelDevice::Auto {
                     eprintln!(
                         "palique: failed to load the streaming model on GPU ({first}); retrying on CPU"
                     );
@@ -190,7 +190,7 @@ fn ensure_model(cfg: &Config, slot: &mut Option<Loaded>) -> Result<(), String> {
                     })?;
                     eprintln!(
                         "palique: streaming model {} loaded (CPU, NeMo-Speech.cpp {})",
-                        cfg.streaming.model,
+                        cfg.nemotron.model,
                         rec.version()
                     );
                     rec
@@ -203,7 +203,7 @@ fn ensure_model(cfg: &Config, slot: &mut Option<Loaded>) -> Result<(), String> {
         let rec = attempt(-1).map_err(|e| format!("could not load the streaming model: {e}"))?;
         eprintln!(
             "palique: streaming model {} loaded (CPU, NeMo-Speech.cpp {})",
-            cfg.streaming.model,
+            cfg.nemotron.model,
             rec.version()
         );
         rec

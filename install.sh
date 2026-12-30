@@ -95,21 +95,22 @@ max_duration_secs = 300
 # Short beep when starting and stopping recording.
 beep = false
 
-[model]
-# Whisper model from https://huggingface.co/ggerganov/whisper.cpp (ggml-<name>.bin file).
-name = "large-v3-turbo-q5_0"
-# Seconds of inactivity after which the model is released from GPU/RAM (0 = never release).
-idle_unload_secs = 120
-# Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
-device = "auto"
-
 [engine]
 # Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
 # "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto"),
 # or "tinyasr-stream" (streaming, CPU only; needs a concrete language, not "auto").
 backend = "whisper"
+# Seconds of inactivity after which the model is released from GPU/RAM (0 = never release).
+idle_unload_secs = 120
+# Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
+# Ignored by the TinyASR backends (CPU only).
+device = "auto"
 
-[streaming]
+[whisper]
+# Whisper model from https://huggingface.co/ggerganov/whisper.cpp (ggml-<name>.bin file).
+model = "large-v3-turbo-q5_0"
+
+[nemotron]
 # Nemotron 3.5 ASR Streaming model (GGUF from Hugging Face).
 model = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
 # Streaming latency in ms: 80, 160, 320, 560, or 1120.

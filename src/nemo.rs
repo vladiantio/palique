@@ -216,7 +216,7 @@ impl NemoRecognizer {
     /// Loads a streaming GGUF model. `gpu >= 0` selects a CUDA device; `-1` uses CPU.
     pub fn load(path: &Path, gpu: i32, chunk_ms: u32, endpoint_ms: u32) -> Result<Self, String> {
         let right_context = chunk_to_right_context(chunk_ms)
-            .ok_or_else(|| format!("unsupported streaming.chunk_ms: {chunk_ms}"))?;
+            .ok_or_else(|| format!("unsupported nemotron.chunk_ms: {chunk_ms}"))?;
         let api = Arc::new(NemoApi::load()?);
         let path_str = path
             .to_str()

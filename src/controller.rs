@@ -364,7 +364,7 @@ impl Service {
                 .streaming_tx
                 .send(StreamingRequest::Start {
                     id,
-                    language: self.cfg.streaming_language_opt(),
+                    language: self.cfg.nemotron_language_opt(),
                 })
                 .map_err(|e| e.to_string()),
         };
@@ -484,7 +484,7 @@ impl Service {
                             .map_err(|_| "the transcription engine is not available".to_string())?;
                     }
                     _ => {
-                        download::ensure_model(&cfg.model.name, true)?;
+                        download::ensure_model(&cfg.whisper.model, true)?;
                         engine_tx
                             .send(EngineRequest::Transcribe {
                                 samples,

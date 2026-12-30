@@ -18,8 +18,8 @@ pub fn ensure_model(name: &str, notify_start: bool) -> Result<PathBuf, String> {
 
 /// Ensures the configured streaming GGUF model exists at `~/.local/share/palique/models/`.
 pub fn ensure_streaming_model(name: &str, notify_start: bool) -> Result<PathBuf, String> {
-    let path = config::streaming_model_path(name);
-    let url = config::streaming_model_url(name);
+    let path = config::nemotron_model_path(name);
+    let url = config::nemotron_model_url(name);
     ensure_file(&path, &url, name, notify_start)
 }
 

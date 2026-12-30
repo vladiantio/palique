@@ -1,6 +1,6 @@
 //! TinyASR engine on its own thread: batch transcription (`Transcription`) and
 //! streaming sessions (`Session`) share lazy model loading, language handling,
-//! and release after inactivity. TinyASR runs on CPU only, so `model.device` is
+//! and release after inactivity. TinyASR runs on CPU only, so `engine.device` is
 //! ignored.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -31,7 +31,7 @@ pub enum TinyAsrRequest {
 }
 
 /// Starts the TinyASR engine thread. The model is loaded on the first request
-/// and released after `model.idle_unload_secs` seconds without work.
+/// and released after `engine.idle_unload_secs` seconds without work.
 pub fn spawn_engine(
     cfg: Config,
     event_tx: Sender<Event>,
@@ -42,7 +42,7 @@ pub fn spawn_engine(
 }
 
 fn engine_loop(cfg: Config, rx: Receiver<TinyAsrRequest>, event_tx: Sender<Event>) {
-    let idle = Duration::from_secs(cfg.model.idle_unload_secs);
+    let idle = Duration::from_secs(cfg.engine.idle_unload_secs);
     let mut models: Option<tinyasr::Models> = None;
     let mut queued: Option<TinyAsrRequest> = None;
 
@@ -61,7 +61,7 @@ fn engine_loop(cfg: Config, rx: Receiver<TinyAsrRequest>, event_tx: Sender<Event
                     if models.take().is_some() {
                         eprintln!(
                             "palique: tinyasr model released after {} s of inactivity",
-                            cfg.model.idle_unload_secs
+                            cfg.engine.idle_unload_secs
                         );
                     }
                     None
@@ -123,7 +123,7 @@ fn load_models(cfg: &Config) -> Result<tinyasr::Models, String> {
         .map_err(|e| format!("could not load tinyasr model {pack}: {e}"))?;
     models.set_threads(cpu_threads(cfg));
     eprintln!(
-        "palique: tinyasr model {pack} loaded (CPU, tinyasr {}; model.device ignored)",
+        "palique: tinyasr model {pack} loaded (CPU, tinyasr {}; engine.device ignored)",
         tinyasr::version()
     );
     Ok(models)

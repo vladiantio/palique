@@ -17,7 +17,7 @@ the state (idle, recording, streaming, transcribing, ready, or error).
 - **Streaming mode (optional)**: `engine.backend = "nemotron"` uses the
   cache-aware Nemotron 3.5 model through the NeMo-Speech.cpp C API. Words are
   committed with LocalAgreement-2 as they stabilize (never retracted), utterance
-  endings are finalized on silence (`streaming.endpoint_ms`), and the pending
+  endings are finalized on silence (`nemotron.endpoint_ms`), and the pending
   text is shown in the HUD while streaming. The runtime is loaded dynamically
   from user space, so no Python or system packages are needed.
 - **TinyASR streaming (optional)**: `engine.backend = "tinyasr-stream"` uses a
@@ -123,7 +123,7 @@ palique model download   # download the configured model
 palique setup            # create the default config (if missing) and download the model
 ```
 
-You can use another model by changing `model.name` in the config (for example
+You can use another model by changing `whisper.model` in the config (for example
 `small-q5_1` or `medium-q5_0`; the file is `ggml-<name>.bin` from the same repo).
 
 The streaming backend uses `nvidia/nemotron-3.5-asr-streaming-0.6b` Q8_0
@@ -142,9 +142,9 @@ does not auto-detect, so `language = "auto"` and codes without a pack are
 rejected. The pack and the required Silero VAD model (`silero_vad.onnx`) are
 downloaded on demand from <https://huggingface.co/TelegramMessenger/TinyASR>
 into `~/.local/share/palique/models/tinyasr/`, decompressed, and the `.gz` files
-are removed. Both TinyASR backends share the same loaded model; `model.device`
-is ignored for them (CPU only) and `model.idle_unload_secs` still releases the
-model after inactivity. The `[streaming]` settings apply only to Nemotron;
+are removed. Both TinyASR backends share the same loaded model; `engine.device`
+is ignored for them (CPU only) and `engine.idle_unload_secs` still releases the
+model after inactivity. The `[nemotron]` settings apply only to Nemotron;
 TinyASR streaming uses its built-in end-of-turn detection.
 
 The `[tinyasr]` section configures both TinyASR backends:
@@ -211,7 +211,7 @@ and writes its log to `$XDG_RUNTIME_DIR/palique/service.log`.
 - **Streaming backend** (`[engine] backend = "nemotron"`): while recording, the
   HUD shows the pending (not yet typed) text above the waveform. Word prefixes
   shared by two consecutive partial hypotheses are committed immediately;
-  `is_final` results after `streaming.endpoint_ms` of silence commit the rest of
+  `is_final` results after `nemotron.endpoint_ms` of silence commit the rest of
   each utterance, and stopping the dictation flushes the tail before delivery.
   With target `cursor`, committed fragments are typed as they stabilize and are
   never retracted (no Backspace); if cursor insertion fails mid-stream, capture
@@ -225,12 +225,18 @@ and writes its log to `$XDG_RUNTIME_DIR/palique/service.log`.
   clipboard), but commits come from TinyASR's native `Commit` events per
   sentence or utterance (no LocalAgreement) and the HUD preview is TinyASR's
   `Partial` text. TinyASR's end-of-turn detection and trailing-silence cutoff are
-  internal; the `[streaming]` keys apply only to Nemotron.
+  internal; the `[nemotron]` keys apply only to Nemotron.
 
 ## Configuration
 
 `~/.config/palique/config.toml` (reloaded when the service restarts: run
-`palique service restart`):
+`palique service restart`). Options are grouped per backend: `[whisper]`,
+`[nemotron]`, and `[tinyasr]`; `[engine]` selects the backend and holds the
+shared model lifecycle (`idle_unload_secs`, `device`). Configurations in the old
+layout (`[model]` and `[streaming]`) are migrated automatically on load:
+`config.toml` is rewritten in the new layout with its values preserved, a
+`config.toml.bak` backup is created first, and the original is left untouched if
+the migrated config does not validate or cannot be written.
 
 ```toml
 # Palique configuration
@@ -249,21 +255,22 @@ max_duration_secs = 300
 # Short beep when starting and stopping recording.
 beep = false
 
-[model]
-# Whisper model from https://huggingface.co/ggerganov/whisper.cpp (ggml-<name>.bin file).
-name = "large-v3-turbo-q5_0"
-# Seconds of inactivity after which the model is released from GPU/RAM (0 = never release).
-idle_unload_secs = 120
-# Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
-device = "auto"
-
 [engine]
 # Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
 # "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto"),
 # or "tinyasr-stream" (streaming, CPU only; needs a concrete language, not "auto").
 backend = "whisper"
+# Seconds of inactivity after which the model is released from GPU/RAM (0 = never release).
+idle_unload_secs = 120
+# Inference device: "auto" (GPU if available; otherwise CPU), "cuda", or "cpu".
+# Ignored by the TinyASR backends (CPU only).
+device = "auto"
 
-[streaming]
+[whisper]
+# Whisper model from https://huggingface.co/ggerganov/whisper.cpp (ggml-<name>.bin file).
+model = "large-v3-turbo-q5_0"
+
+[nemotron]
 # Nemotron 3.5 ASR Streaming model (GGUF from Hugging Face).
 model = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
 # Streaming latency in ms: 80, 160, 320, 560, or 1120.
@@ -313,8 +320,8 @@ and put its name (for example `alsa_input.pci-0000_00_1f.3.analog-stereo`) in
 `audio.device`.
 
 To enable real-time streaming, set `[engine] backend = "nemotron"` and restart
-the service. `streaming.chunk_ms` accepts 80, 160, 320, 560, or 1120 (lower is
-more responsive, higher is slightly more accurate); `streaming.endpoint_ms`
+the service. `nemotron.chunk_ms` accepts 80, 160, 320, 560, or 1120 (lower is
+more responsive, higher is slightly more accurate); `nemotron.endpoint_ms`
 controls how much trailing silence finalizes an utterance. The configured
 `language` is mapped to a locale prompt for Nemotron (for example `es` →
 `es-ES`, `en` → `en-US`; `auto` enables automatic language detection).

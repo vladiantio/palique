@@ -19,7 +19,7 @@ pub enum EngineRequest {
 }
 
 /// Starts the engine thread. The model is loaded on the first request and
-/// released after `model.idle_unload_secs` seconds without work.
+/// released after `engine.idle_unload_secs` seconds without work.
 pub fn spawn_engine(cfg: Config) -> (Sender<EngineRequest>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || engine_loop(cfg, rx));
@@ -30,7 +30,7 @@ fn engine_loop(cfg: Config, rx: Receiver<EngineRequest>) {
     // Silence whisper.cpp/ggml internal logs (they do not include content, but they are noise).
     whisper_rs::install_logging_hooks();
 
-    let idle = Duration::from_secs(cfg.model.idle_unload_secs);
+    let idle = Duration::from_secs(cfg.engine.idle_unload_secs);
     let mut ctx: Option<WhisperContext> = None;
 
     loop {
@@ -46,7 +46,7 @@ fn engine_loop(cfg: Config, rx: Receiver<EngineRequest>) {
                     if ctx.take().is_some() {
                         eprintln!(
                             "palique: model released after {} s of inactivity",
-                            cfg.model.idle_unload_secs
+                            cfg.engine.idle_unload_secs
                         );
                     }
                     None
@@ -78,7 +78,7 @@ fn cpu_threads() -> i32 {
 }
 
 fn load_context(cfg: &Config) -> Result<WhisperContext, String> {
-    let path = config::model_path(&cfg.model.name);
+    let path = config::model_path(&cfg.whisper.model);
     if !path.is_file() {
         return Err(format!(
             "model not found at {}; run `palique model download`",
@@ -96,18 +96,18 @@ fn load_context(cfg: &Config) -> Result<WhisperContext, String> {
         WhisperContext::new_with_params(&path_str, params).map_err(|e| e.to_string())
     };
 
-    let try_gpu = matches!(cfg.model.device, ModelDevice::Auto | ModelDevice::Cuda);
+    let try_gpu = matches!(cfg.engine.device, ModelDevice::Auto | ModelDevice::Cuda);
     match attempt(try_gpu) {
         Ok(ctx) => {
             eprintln!(
                 "palique: model {} loaded ({})",
-                cfg.model.name,
+                cfg.whisper.model,
                 if try_gpu { "GPU if available" } else { "CPU" }
             );
             Ok(ctx)
         }
         Err(first) => {
-            if cfg.model.device == ModelDevice::Auto && try_gpu {
+            if cfg.engine.device == ModelDevice::Auto && try_gpu {
                 eprintln!(
                     "palique: failed to load the model on GPU ({first}); retrying on CPU"
                 );

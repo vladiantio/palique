@@ -258,9 +258,9 @@ fn cmd_model_download() -> u8 {
 
 fn download_configured_model(cfg: &config::Config) -> u8 {
     let result = match cfg.engine.backend {
-        config::EngineBackend::Whisper => download::ensure_model(&cfg.model.name, false),
+        config::EngineBackend::Whisper => download::ensure_model(&cfg.whisper.model, false),
         config::EngineBackend::Nemotron => {
-            download::ensure_streaming_model(&cfg.streaming.model, false)
+            download::ensure_streaming_model(&cfg.nemotron.model, false)
         }
         config::EngineBackend::Tinyasr | config::EngineBackend::TinyasrStream => {
             match cfg.tinyasr_pack() {

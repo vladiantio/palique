@@ -31,14 +31,14 @@ the `.gz` files removed, under `~/.local/share/palique/models/tinyasr/`.
 ensure them; changing language keeps old packs. Both backends share the pack and
 VAD.
 
-TinyASR runs on CPU only: `model.device` is ignored and logged. The `[tinyasr]`
+TinyASR runs on CPU only: `engine.device` is ignored and logged. The `[tinyasr]`
 section configures both backends: `beam` (1–8, default 4, for `Transcription`
 and `Session`), `threads` (0 = all available logical cores, up to 256; `1` =
 one thread), `low_cpu` (streaming sessions only, default false) and `hotwords`
 (non-empty phrases passed trimmed to `set_context_phrases` with the default
 score in both modes). Defaults keep the original behavior; `tinypar`
 paragraphing and `tinylid` language detection are not loaded. Lazy loading and
-`model.idle_unload_secs` unloading mirror the other engines. `src/tinyasr.rs`
+`engine.idle_unload_secs` unloading mirror the other engines. `src/tinyasr.rs`
 owns one thread, one request channel and one loaded `Models` shared by both
 backends: batch requests use `Transcription`, streaming requests use `Session`
 and emit the controller's existing `StreamingPreview` / `StreamingCommit` /
@@ -51,6 +51,6 @@ from its end-of-turn head or 3 s of silence) as `StreamingCommit`; there is no
 LocalAgreement layer. `Partial { open, tail }` words feed the HUD preview.
 `finish()` flushes the final commit, and delivery, clipboard target, mid-stream
 cursor fallback and tray states reuse the existing streaming flow. The
-`[streaming]` settings (`model`, `chunk_ms`, `endpoint_ms`) apply only to
+`[nemotron]` settings (`model`, `chunk_ms`, `endpoint_ms`) apply only to
 Nemotron; TinyASR streaming uses its internal constants and the `[tinyasr]`
 options above.
