@@ -10,7 +10,8 @@ duplicated or written to disk: the `pw-record` reader thread sends only RMS in
 
 The surface sits on the overlay layer with an empty input region and
 `keyboard_interactivity = none`, so it never steals focus or clicks; it appears
-only during Recording and is destroyed when it closes. If there is no Wayland
+during Recording and Streaming (during streaming the bottom strip also shows
+the pending text) and is destroyed when capture ends. If there is no Wayland
 connection or the compositor does not support layer-shell, a warning is logged
 and dictation keeps working. Rejected alternatives: GTK/`gtk-layer-shell` (conflicts
 with ADR 0004 and the lightweight rule), delegating to noctalia/quickshell (couples

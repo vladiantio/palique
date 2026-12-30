@@ -44,15 +44,15 @@ Clipboard delivery that replaces a failed cursor insertion, so the transcription
 The most recent transcription of the current session, kept so it can be copied again.
 
 **Service**:
-Background process that keeps Palique's state, the tray icon, and the transcription engine, and handles commands over a socket.
+Background process that keeps Palique's state, the tray icon, and the transcription engines, and handles commands over a socket.
 _Avoid_: daemon
 
 **State**:
-Palique's situation reflected in the tray icon: idle, recording, streaming (when the backend is Nemotron; same icon as recording), transcribing, ready, or error.
+Palique's situation reflected in the tray icon: idle, recording, streaming (with a streaming backend; same icon as recording), transcribing, ready, or error.
 _Avoid_: mode
 
 **Streaming backend**:
-Transcription engine that processes audio while recording instead of waiting for Delivery (Nemotron 3.5 over NeMo-Speech.cpp).
+Transcription engine that processes audio while recording instead of waiting for Delivery (Nemotron 3.5 over NeMo-Speech.cpp or TinyASR streaming).
 _Avoid_: live mode, realtime mode
 
 **Committed text**:

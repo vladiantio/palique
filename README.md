@@ -27,10 +27,10 @@ the state (idle, recording, streaming, transcribing, ready, or error).
   the same language pack and Silero VAD as the `tinyasr` batch backend.
 - **Lightweight**: a single executable for Whisper (~55 MB with CUDA for one
   architecture; ~4 MB in CPU-only builds), no Python, no GTK, and no heavy
-  daemons. The streaming backend loads the NeMo-Speech.cpp runtime (installed in
-  user space by `install.sh`) only when needed.
-  The model is loaded on the first dictation and released from GPU/RAM after
-  `idle_unload_secs` seconds of inactivity (0 VRAM at rest).
+  daemons. The Nemotron streaming backend loads the NeMo-Speech.cpp runtime
+  (installed in user space by `install.sh`) only when needed.
+  Models are loaded on the first dictation and released from GPU/RAM after
+  `engine.idle_unload_secs` seconds of inactivity (0 VRAM at rest).
 - **No `sudo`**: installation, configuration, model, and runtime live in user
   space.
 - **Cursor or clipboard**: cursor insertion with the Wayland
@@ -38,11 +38,14 @@ the state (idle, recording, streaming, transcribing, ready, or error).
   if insertion fails, the transcription is copied to the clipboard and a
   notification is shown.
 - **SNI tray**: icon with states, contextual tooltip with the state and active
-  transcription engine (Whisper or Nemotron), context menu, and left click to
-  dictate; implemented with pure D-Bus (`ksni`), no graphics toolkit.
-- **Waveform HUD**: while recording, a Wayland overlay (`wlr-layer-shell`) shows
-  a real-time waveform without stealing focus or clicks; it hides when recording
-  stops. Drawn in software with SHM buffers, no GTK or external dependencies.
+  transcription engine (Whisper, Nemotron, TinyASR, or TinyASR Streaming),
+  context menu, and left click to dictate; implemented with pure D-Bus (`ksni`),
+  no graphics toolkit.
+- **Waveform HUD**: while recording or streaming, a Wayland overlay
+  (`wlr-layer-shell`) shows a real-time waveform without stealing focus or
+  clicks (during streaming it also shows the pending text); it hides when
+  capture stops. Drawn in software with SHM buffers, no GTK or external
+  dependencies.
 - **Private**: audio and transcriptions are never written to disk; only the last
   transcription is kept in memory.
 
@@ -126,7 +129,7 @@ palique setup            # create the default config (if missing) and download t
 You can use another model by changing `whisper.model` in the config (for example
 `small-q5_1` or `medium-q5_0`; the file is `ggml-<name>.bin` from the same repo).
 
-The streaming backend uses `nvidia/nemotron-3.5-asr-streaming-0.6b` Q8_0
+The Nemotron streaming backend uses `nvidia/nemotron-3.5-asr-streaming-0.6b` Q8_0
 (`nemotron-3.5-asr-streaming-0.6b.q8_0.gguf`, ~742 MB), downloaded to the same
 models folder by `install.sh` or with `palique model download` when
 `engine.backend = "nemotron"`. `palique model download` and `palique setup`
@@ -164,20 +167,21 @@ The `[tinyasr]` section configures both TinyASR backends:
 - **`Mod+D`**: start or stop a dictation that inserts at the cursor.
 - **`Mod+Shift+D`**: start or stop a dictation that copies to the clipboard.
 - **Tray**: left click toggles a dictation with the default target; right click
-  opens the menu (Start dictation/Stop recording or Stop streaming with the
-  Nemotron backend, Start clipboard dictation/Stop recording or Stop streaming,
+  opens the menu: Start dictation / Stop recording / Stop streaming (for the
+  default target), Start clipboard dictation / Stop recording / Stop streaming,
   Copy last transcription, Insert last transcription at cursor, Engine submenu
-  to switch between Whisper, Nemotron, TinyASR, and TinyASR Streaming, Quit).
+  to switch between Whisper, Nemotron, TinyASR, and TinyASR Streaming, and Quit.
   Switching engines applies immediately, unloads the previous model (except
   between the two TinyASR backends, which share it), saves `[engine] backend` to
   `config.toml`, and is disabled while a dictation is in progress.
 - **Tray icon states**: idle (gray microphone), recording (red), streaming (red,
-  labeled "Streaming…" and reusing the recording icon when the backend is
-  Nemotron), transcribing (amber), ready (green, ~1.5 s after delivery), and
-  error (red with "!", ~1.5 s, then back to idle).
-- **HUD**: only visible during Recording, on all monitors or only the one
-  specified in `hud.monitor`; if Wayland or the overlay is not available, a
-  warning is logged and dictation keeps working.
+  labeled "Streaming…" and using the recording icon), transcribing (amber),
+  ready (green, ~1.5 s after delivery), and error (red with "!", ~1.5 s, then
+  back to idle).
+- **HUD**: visible during Recording and Streaming (while streaming it also shows
+  the pending text above the waveform), on all monitors or only the one specified
+  in `hud.monitor`; if Wayland or the overlay is not available, a warning is
+  logged and dictation keeps working.
 
 ### CLI
 
@@ -191,7 +195,7 @@ The `[tinyasr]` section configures both TinyASR backends:
 | `palique toggle [--cursor\|--clipboard]` | Start or stop a dictation. Without options, uses `delivery.default_target`. |
 | `palique copy-last` | Copy the last transcription to the clipboard. |
 | `palique type-last` | Type the last transcription at the cursor. |
-| `palique setup` | Create the default configuration if missing and download the model. |
+| `palique setup` | Create the default configuration if missing (existing configurations are migrated) and download the configured model. |
 | `palique model download` | Download the configured model. |
 | `palique --version` / `--help` | Version / help. |
 
@@ -204,12 +208,13 @@ and writes its log to `$XDG_RUNTIME_DIR/palique/service.log`.
 - Recording ends when toggle is pressed again or when
   `audio.max_duration_secs` is reached (5 min by default; 0 = no cap).
 - If no voice is detected (energy gate), nothing is delivered and a notification
-  is shown; this avoids Whisper hallucinations on silence/noise.
+  is shown; this avoids hallucinated transcriptions on silence/noise.
 - Pressing toggle while transcribing is ignored.
-- The delivered text is Whisper's output trimmed; optionally a trailing space is
-  added with `trailing_space = true`.
-- **Streaming backend** (`[engine] backend = "nemotron"`): while recording, the
-  HUD shows the pending (not yet typed) text above the waveform. Word prefixes
+- The delivered transcription is the active backend's output trimmed; optionally
+  a trailing space is added with `trailing_space = true`.
+- **Nemotron streaming backend** (`[engine] backend = "nemotron"`): while
+  recording, the HUD shows the pending (not yet typed) text above the waveform.
+  Word prefixes
   shared by two consecutive partial hypotheses are committed immediately;
   `is_final` results after `nemotron.endpoint_ms` of silence commit the rest of
   each utterance, and stopping the dictation flushes the tail before delivery.
@@ -319,7 +324,7 @@ To choose a microphone, look at the available sources with `pactl list short sou
 and put its name (for example `alsa_input.pci-0000_00_1f.3.analog-stereo`) in
 `audio.device`.
 
-To enable real-time streaming, set `[engine] backend = "nemotron"` and restart
+To enable Nemotron streaming, set `[engine] backend = "nemotron"` and restart
 the service. `nemotron.chunk_ms` accepts 80, 160, 320, 560, or 1120 (lower is
 more responsive, higher is slightly more accurate); `nemotron.endpoint_ms`
 controls how much trailing silence finalizes an utterance. The configured
@@ -373,7 +378,7 @@ python3 tools/gen_icons.py              # regenerate icons and beeps in assets/
 - For tests without HUD: `PALIQUE_NO_HUD=1 palique service run`.
 - `PALIQUE_NO_TRAY` and `PALIQUE_NO_HUD` are for development only; in normal
   use the tray is provided by noctalia (or any StatusNotifierItem host).
-- The streaming backend needs the NeMo-Speech.cpp runtime installed by
+- The Nemotron streaming backend needs the NeMo-Speech.cpp runtime installed by
   `install.sh` (or point `PALIQUE_NEMO_SDK` at a local install). The binary
   loads it with `dlopen`; `cargo test` and Whisper builds do not need it.
 - After editing the config, restart the service with `palique service restart`.
