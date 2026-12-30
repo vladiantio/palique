@@ -4,14 +4,16 @@ Local, offline voice dictation for Linux (Wayland/niri): speak into the
 microphone, Whisper transcribes with local models on GPU or CPU, and the text is
 inserted at the cursor position or copied to the clipboard. An optional
 streaming backend (Nemotron 3.5 over NeMo-Speech.cpp) types stable fragments at
-the cursor while you speak. A tray icon shows the state (idle, recording,
-streaming, transcribing, ready, or error).
+the cursor while you speak, and an optional lightweight TinyASR backend
+transcribes with small CPU-only models after recording stops. A tray icon shows
+the state (idle, recording, streaming, transcribing, ready, or error).
 
 ## Features
 
-- **Offline**: Whisper (whisper.cpp) statically linked into the binary, plus an
-  optional streaming backend based on Nemotron 3.5 ASR Streaming; models are
-  downloaded once and everything else works without a network.
+- **Offline**: Whisper (whisper.cpp) and TinyASR statically linked into the
+  binary, plus an optional streaming backend based on Nemotron 3.5 ASR
+  Streaming; models are downloaded once and everything else works without a
+  network.
 - **Streaming mode (optional)**: `engine.backend = "nemotron"` uses the
   cache-aware Nemotron 3.5 model through the NeMo-Speech.cpp C API. Words are
   committed with LocalAgreement-2 as they stabilize (never retracted), utterance
@@ -125,6 +127,18 @@ models folder by `install.sh` or with `palique model download` when
 `engine.backend = "nemotron"`. `palique model download` and `palique setup`
 download the model of the configured backend.
 
+The TinyASR backend (`engine.backend = "tinyasr"`) records first and transcribes
+when recording stops like Whisper, using small INT4 Zipformer models (~30–38
+MiB) on CPU only. The model pack is derived from `language` (for example `es` or
+`en` → `en-es-it-pt.tzf.gz`; see `TINYASR_PACKS` in `src/config.rs`). TinyASR
+recognizes exactly one language and does not auto-detect, so `language = "auto"`
+and codes without a pack are rejected. The pack and the required Silero VAD
+model (`silero_vad.onnx`) are downloaded on demand from
+<https://huggingface.co/TelegramMessenger/TinyASR> into
+`~/.local/share/palique/models/tinyasr/`, decompressed, and the `.gz` files are
+removed. `model.device` is ignored for this backend (CPU only);
+`model.idle_unload_secs` still releases the model after inactivity.
+
 ## Usage
 
 - **`Mod+D`**: start or stop a dictation that inserts at the cursor.
@@ -133,8 +147,8 @@ download the model of the configured backend.
   opens the menu (Start dictation/Stop recording or Stop streaming with the
   Nemotron backend, Start clipboard dictation/Stop recording or Stop streaming,
   Copy last transcription, Insert last transcription at cursor, Engine submenu
-  to switch between Whisper and Nemotron, Quit). Switching engines applies
-  immediately, unloads the previous model, saves `[engine] backend` to
+  to switch between Whisper, Nemotron, and TinyASR, Quit). Switching engines
+  applies immediately, unloads the previous model, saves `[engine] backend` to
   `config.toml`, and is disabled while a dictation is in progress.
 - **Tray icon states**: idle (gray microphone), recording (red), streaming (red,
   labeled "Streaming…" and reusing the recording icon when the backend is
@@ -216,7 +230,8 @@ idle_unload_secs = 120
 device = "auto"
 
 [engine]
-# Transcription backend: "whisper" (record, then transcribe) or "nemotron" (streaming).
+# Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
+# or "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto").
 backend = "whisper"
 
 [streaming]
@@ -272,6 +287,9 @@ controls how much trailing silence finalizes an utterance. The configured
   inference, and release after inactivity.
 - `src/streaming.rs`: Nemotron streaming engine thread; lazy model loading,
   chunk processing, endpointing, and release after inactivity.
+- `src/tinyasr.rs`: TinyASR batch engine thread; lazy model loading,
+  full-context transcription on CPU, and release after inactivity. The library
+  itself is vendored in `vendor/tinyasr/` (Apache-2.0; see `PROVENANCE.md`).
 - `src/nemo.rs`: minimal FFI to the NeMo-Speech.cpp C ABI, loaded dynamically
   from `~/.local/share/palique/nemo-speech/` (or `PALIQUE_NEMO_SDK`).
 - `src/agreement.rs`: LocalAgreement-2 word prefix commits and final flush.
@@ -283,7 +301,8 @@ controls how much trailing silence finalizes an utterance. The configured
 - `src/inject.rs`: Wayland client for the `zwp_virtual_keyboard_v1` protocol;
   generates an ephemeral XKB keymap per batch of characters and types.
 - `src/clipboard.rs`: delivery via `wl-copy`.
-- `src/download.rs`: resumable model download with `curl`.
+- `src/download.rs`: resumable model download with `curl` (and `gzip`
+  decompression with `flate2` for TinyASR).
 - `src/tray.rs`: StatusNotifierItem and D-Bus menu with `ksni` and embedded RGBA
   icons.
 - `src/ipc.rs`: line protocol over a Unix socket and lazy service startup.

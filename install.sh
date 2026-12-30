@@ -104,7 +104,8 @@ idle_unload_secs = 120
 device = "auto"
 
 [engine]
-# Transcription backend: "whisper" (record, then transcribe) or "nemotron" (streaming).
+# Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
+# or "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto").
 backend = "whisper"
 
 [streaming]

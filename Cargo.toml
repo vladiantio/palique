@@ -21,6 +21,8 @@ libloading = "0.8"
 font8x8 = "0.3"
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tinyasr = { path = "vendor/tinyasr" }
 
 [profile.release]
 opt-level = 3

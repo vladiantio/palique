@@ -113,6 +113,7 @@ impl PaliqueTray {
         let selected = match engine {
             EngineBackend::Whisper => 0,
             EngineBackend::Nemotron => 1,
+            EngineBackend::Tinyasr => 2,
         };
         SubMenu {
             label: "Engine".into(),
@@ -123,6 +124,7 @@ impl PaliqueTray {
                     let backend = match index {
                         0 => EngineBackend::Whisper,
                         1 => EngineBackend::Nemotron,
+                        2 => EngineBackend::Tinyasr,
                         _ => return,
                     };
                     let _ = tray.tx.send(Event::EngineSelected(backend));
@@ -135,6 +137,11 @@ impl PaliqueTray {
                     },
                     RadioItem {
                         label: EngineBackend::Nemotron.label().into(),
+                        enabled,
+                        ..Default::default()
+                    },
+                    RadioItem {
+                        label: EngineBackend::Tinyasr.label().into(),
                         enabled,
                         ..Default::default()
                     },
@@ -352,11 +359,17 @@ mod tests {
         assert_eq!(group.selected, 0);
         assert_eq!(group.options[0].label, "Whisper");
         assert_eq!(group.options[1].label, "Nemotron");
+        assert_eq!(group.options[2].label, "TinyASR");
         assert!(group.options.iter().all(|option| option.enabled));
 
         (group.select)(&mut tray, 1);
         match rx.try_recv().expect("engine event") {
             Event::EngineSelected(EngineBackend::Nemotron) => {}
+            _ => panic!("unexpected event"),
+        }
+        (group.select)(&mut tray, 2);
+        match rx.try_recv().expect("engine event") {
+            Event::EngineSelected(EngineBackend::Tinyasr) => {}
             _ => panic!("unexpected event"),
         }
 

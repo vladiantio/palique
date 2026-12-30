@@ -10,6 +10,55 @@ pub const APP: &str = "palique";
 pub const MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 pub const STREAMING_MODEL_BASE_URL: &str =
     "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/main";
+pub const TINYASR_MODEL_BASE_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main";
+
+/// TinyASR model packs (file name without extension in `models/`) and the
+/// language codes each one recognizes. Packs that share a language (`en`) are
+/// listed in preference order.
+pub const TINYASR_PACKS: &[(&str, &[&str])] = &[
+    ("am", &["am"]),
+    ("ar", &["ar"]),
+    ("be", &["be"]),
+    ("bn", &["bn"]),
+    ("el", &["el"]),
+    ("fa", &["fa"]),
+    ("he", &["he"]),
+    ("ja", &["ja"]),
+    ("ko", &["ko"]),
+    ("ku", &["ku"]),
+    ("mn", &["mn"]),
+    ("my", &["my"]),
+    ("tg", &["tg"]),
+    ("tk", &["tk"]),
+    ("uz", &["uz"]),
+    ("vi", &["vi"]),
+    ("yue", &["yue"]),
+    ("zh", &["zh"]),
+    ("en-es-it-pt", &["en", "es", "it", "pt"]),
+    ("en-ru-uk", &["en", "ru", "uk"]),
+    ("en-fa", &["en", "fa"]),
+    ("en-km", &["en", "km"]),
+    ("bg-sr-hr-bs-sl-mk", &["bg", "sr", "hr", "bs", "sl", "mk"]),
+    ("fr-de", &["fr", "de"]),
+    ("gu-bn-pa-si-or-as", &["gu", "bn", "pa", "si", "or", "as"]),
+    ("hi-mr-ur", &["hi", "mr", "ur"]),
+    ("hu-fi-et", &["hu", "fi", "et"]),
+    ("id-ms", &["id", "ms"]),
+    ("ka-hy", &["ka", "hy"]),
+    ("kk-ky", &["kk", "ky"]),
+    ("lt-lv", &["lt", "lv"]),
+    (
+        "nl-sv-no-da-is-af",
+        &["nl", "sv", "nb", "nn", "no", "da", "is", "af"],
+    ),
+    ("pl-cs-sk", &["pl", "cs", "sk"]),
+    ("ro-sq", &["ro", "sq"]),
+    ("ta-te-kn-ml", &["ta", "te", "kn", "ml"]),
+    ("th-lo", &["th", "lo"]),
+    ("tr-az", &["tr", "az"]),
+    ("tt-ba", &["tt", "ba"]),
+];
 
 /// Delivery target of a transcription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +240,7 @@ pub enum ModelDevice {
 pub enum EngineBackend {
     Whisper,
     Nemotron,
+    Tinyasr,
 }
 
 impl EngineBackend {
@@ -198,6 +248,7 @@ impl EngineBackend {
         match self {
             EngineBackend::Whisper => "Whisper",
             EngineBackend::Nemotron => "Nemotron",
+            EngineBackend::Tinyasr => "TinyASR",
         }
     }
 
@@ -205,6 +256,7 @@ impl EngineBackend {
         match self {
             EngineBackend::Whisper => "whisper",
             EngineBackend::Nemotron => "nemotron",
+            EngineBackend::Tinyasr => "tinyasr",
         }
     }
 }
@@ -217,8 +269,9 @@ where
     match raw.trim().to_ascii_lowercase().as_str() {
         "whisper" => Ok(EngineBackend::Whisper),
         "nemotron" => Ok(EngineBackend::Nemotron),
+        "tinyasr" => Ok(EngineBackend::Tinyasr),
         _ => Err(serde::de::Error::custom(format!(
-            "invalid engine.backend {raw:?}; use \"whisper\" or \"nemotron\""
+            "invalid engine.backend {raw:?}; use \"whisper\", \"nemotron\", or \"tinyasr\""
         ))),
     }
 }
@@ -364,6 +417,9 @@ impl Config {
         if self.language.trim().is_empty() {
             return Err("language cannot be empty (use \"auto\" for auto-detection)".into());
         }
+        if self.engine.backend == EngineBackend::Tinyasr {
+            self.tinyasr_pack()?;
+        }
         let name = self.model.name.trim();
         if name.is_empty()
             || name.contains('/')
@@ -429,6 +485,25 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// TinyASR pack for the configured language (tinyasr recognizes exactly one
+    /// language and has no auto-detection).
+    pub fn tinyasr_pack(&self) -> Result<&'static str, String> {
+        let lang = self.language.trim();
+        if lang.eq_ignore_ascii_case("auto") {
+            return Err(
+                "engine.backend = \"tinyasr\" needs a concrete language (tinyasr does not auto-detect); set language to a supported code such as \"es\""
+                    .into(),
+            );
+        }
+        tinyasr_pack(lang).ok_or_else(|| {
+            format!(
+                "language {:?} has no TinyASR model pack; supported codes: {}",
+                lang,
+                tinyasr_supported_languages()
+            )
+        })
     }
 
     /// Language as passed to whisper.cpp (`None` = auto-detect).
@@ -519,7 +594,8 @@ idle_unload_secs = 120
 device = "auto"
 
 [engine]
-# Transcription backend: "whisper" (record, then transcribe) or "nemotron" (streaming).
+# Transcription backend: "whisper" (record, then transcribe), "nemotron" (streaming),
+# or "tinyasr" (record, then transcribe, CPU only; needs a concrete language, not "auto").
 backend = "whisper"
 
 [streaming]
@@ -602,6 +678,53 @@ pub fn streaming_model_path(name: &str) -> PathBuf {
 
 pub fn streaming_model_url(name: &str) -> String {
     format!("{STREAMING_MODEL_BASE_URL}/{}", name.trim())
+}
+
+/// TinyASR pack that covers `language` (first pack listed for shared languages).
+pub fn tinyasr_pack(language: &str) -> Option<&'static str> {
+    let lang = language.trim();
+    if lang.is_empty() || lang.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let base = lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    TINYASR_PACKS
+        .iter()
+        .find_map(|(pack, langs)| langs.iter().any(|code| *code == base).then_some(*pack))
+}
+
+/// Sorted, comma-separated list of language codes with a TinyASR model pack.
+pub fn tinyasr_supported_languages() -> String {
+    let mut codes: Vec<&str> = TINYASR_PACKS
+        .iter()
+        .flat_map(|(_, langs)| langs.iter().copied())
+        .collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes.join(", ")
+}
+
+pub fn tinyasr_dir() -> PathBuf {
+    models_dir().join("tinyasr")
+}
+
+pub fn tinyasr_model_path(pack: &str) -> PathBuf {
+    tinyasr_dir().join(format!("{pack}.tzf"))
+}
+
+pub fn tinyasr_model_url(pack: &str) -> String {
+    format!("{TINYASR_MODEL_BASE_URL}/models/{pack}.tzf.gz")
+}
+
+pub fn tinyasr_vad_path() -> PathBuf {
+    tinyasr_dir().join("silero_vad.onnx")
+}
+
+pub fn tinyasr_vad_url() -> String {
+    format!("{TINYASR_MODEL_BASE_URL}/models/silero_vad.onnx.gz")
 }
 
 /// User-space directory with the NeMo-Speech.cpp runtime (`bin/`, `lib/`).
@@ -942,6 +1065,61 @@ mod tests {
         assert_eq!(cfg.streaming_language_opt().as_deref(), Some("es-MX"));
         cfg.language = "auto".into();
         assert_eq!(cfg.streaming_language_opt(), None);
+    }
+
+    #[test]
+    fn tinyasr_maps_languages_to_packs() {
+        assert_eq!(TINYASR_PACKS.len(), 38);
+        assert_eq!(tinyasr_pack("es"), Some("en-es-it-pt"));
+        assert_eq!(tinyasr_pack("en"), Some("en-es-it-pt"));
+        assert_eq!(tinyasr_pack("EN"), Some("en-es-it-pt"));
+        assert_eq!(tinyasr_pack("es-MX"), Some("en-es-it-pt"));
+        assert_eq!(tinyasr_pack("pt_BR"), Some("en-es-it-pt"));
+        assert_eq!(tinyasr_pack("ru"), Some("en-ru-uk"));
+        assert_eq!(tinyasr_pack("uk"), Some("en-ru-uk"));
+        assert_eq!(tinyasr_pack("de"), Some("fr-de"));
+        assert_eq!(tinyasr_pack("fa"), Some("fa"));
+        assert_eq!(tinyasr_pack("km"), Some("en-km"));
+        assert_eq!(tinyasr_pack("bn"), Some("bn"));
+        assert_eq!(tinyasr_pack("nb"), Some("nl-sv-no-da-is-af"));
+        assert_eq!(tinyasr_pack("zh-Hant"), Some("zh"));
+        assert_eq!(tinyasr_pack("yue"), Some("yue"));
+        assert_eq!(tinyasr_pack("ca"), None);
+        assert_eq!(tinyasr_pack("auto"), None);
+        assert_eq!(tinyasr_pack(""), None);
+        for (_, langs) in TINYASR_PACKS {
+            assert!(!langs.is_empty());
+            for lang in *langs {
+                assert!(tinyasr_pack(lang).is_some(), "language {lang} has no pack");
+            }
+        }
+    }
+
+    #[test]
+    fn validates_tinyasr_language() {
+        let mut cfg = Config::default();
+        cfg.engine.backend = EngineBackend::Tinyasr;
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.tinyasr_pack().as_deref(), Ok("en-es-it-pt"));
+        cfg.language = "es-MX".into();
+        assert!(cfg.validate().is_ok());
+
+        cfg.language = "auto".into();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("does not auto-detect"), "{err}");
+        cfg.language = "ca".into();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("no TinyASR model pack"), "{err}");
+
+        cfg.engine.backend = EngineBackend::Whisper;
+        cfg.language = "auto".into();
+        assert!(cfg.validate().is_ok());
+
+        let parsed: Config =
+            toml::from_str("[engine]\nbackend = \"tinyasr\"\n").expect("tinyasr backend");
+        assert_eq!(parsed.engine.backend, EngineBackend::Tinyasr);
+        assert_eq!(parsed.engine.backend.label(), "TinyASR");
+        assert_eq!(parsed.engine.backend.as_str(), "tinyasr");
     }
 
     #[test]

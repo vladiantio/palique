@@ -15,6 +15,7 @@ use crate::engine::{self, EngineRequest};
 use crate::hud::{self, Hud};
 use crate::ipc::{self, IpcCmd};
 use crate::streaming::{self, StreamingRequest};
+use crate::tinyasr::{self, TinyAsrRequest};
 use crate::tray::{self, PaliqueTray, TrayState};
 use crate::{clipboard, download, inject, notify};
 
@@ -88,6 +89,7 @@ struct Service {
     next_id: u64,
     tray_generation: u64,
     engine_tx: Sender<EngineRequest>,
+    tinyasr_tx: Sender<TinyAsrRequest>,
     streaming_tx: Sender<StreamingRequest>,
     streaming: Option<StreamingSession>,
     socket_path: PathBuf,
@@ -113,6 +115,7 @@ pub fn run_service() -> Result<(), String> {
     let tray = tray::spawn(tx.clone(), TrayState::Idle, cfg.engine.backend);
     ipc::spawn_server(listener, tx.clone());
     let (engine_tx, _engine_handle) = engine::spawn_engine(cfg.clone());
+    let (tinyasr_tx, _tinyasr_handle) = tinyasr::spawn_engine(cfg.clone());
     let (streaming_tx, _streaming_handle) = streaming::spawn_engine(cfg.clone(), tx.clone());
 
     let mut svc = Service {
@@ -126,6 +129,7 @@ pub fn run_service() -> Result<(), String> {
         next_id: 1,
         tray_generation: 0,
         engine_tx,
+        tinyasr_tx,
         streaming_tx,
         streaming: None,
         socket_path: sock,
@@ -237,6 +241,9 @@ impl Service {
             EngineBackend::Nemotron => {
                 let _ = self.streaming_tx.send(StreamingRequest::Unload);
             }
+            EngineBackend::Tinyasr => {
+                let _ = self.tinyasr_tx.send(TinyAsrRequest::Unload);
+            }
         }
         self.refresh_tray();
         if let Err(e) = config::save_engine_backend(backend) {
@@ -269,7 +276,9 @@ impl Service {
             Phase::Idle => {
                 let target = requested.unwrap_or(self.cfg.delivery.default_target);
                 match self.cfg.engine.backend {
-                    EngineBackend::Whisper => self.start_whisper_recording(target),
+                    EngineBackend::Whisper | EngineBackend::Tinyasr => {
+                        self.start_batch_recording(target)
+                    }
                     EngineBackend::Nemotron => self.start_streaming_recording(target),
                 }
             }
@@ -294,7 +303,7 @@ impl Service {
         }
     }
 
-    fn start_whisper_recording(&mut self, target: Target) -> String {
+    fn start_batch_recording(&mut self, target: Target) -> String {
         let id = self.next_id;
         self.next_id += 1;
         let (level_tx, level_rx) = if hud::enabled(&self.cfg.hud) {
@@ -390,13 +399,13 @@ impl Service {
 
     fn stop_recording(&mut self) {
         match &self.phase {
-            Phase::Recording { .. } => self.stop_whisper_recording(),
+            Phase::Recording { .. } => self.stop_batch_recording(),
             Phase::Streaming { .. } => self.finish_streaming_capture(),
             _ => {}
         }
     }
 
-    fn stop_whisper_recording(&mut self) {
+    fn stop_batch_recording(&mut self) {
         let prev = std::mem::replace(&mut self.phase, Phase::Idle);
         let Phase::Recording {
             id,
@@ -425,16 +434,32 @@ impl Service {
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let engine_tx = self.engine_tx.clone();
+        let tinyasr_tx = self.tinyasr_tx.clone();
+        let backend = self.cfg.engine.backend;
         thread::spawn(move || {
             let result = (|| -> Result<Option<String>, String> {
-                download::ensure_model(&cfg.model.name, true)?;
                 let (reply_tx, reply_rx) = mpsc::channel();
-                engine_tx
-                    .send(EngineRequest::Transcribe {
-                        samples,
-                        reply: reply_tx,
-                    })
-                    .map_err(|_| "the transcription engine is not available".to_string())?;
+                match backend {
+                    EngineBackend::Tinyasr => {
+                        let pack = cfg.tinyasr_pack()?;
+                        download::ensure_tinyasr_models(pack, true)?;
+                        tinyasr_tx
+                            .send(TinyAsrRequest::Transcribe {
+                                samples,
+                                reply: reply_tx,
+                            })
+                            .map_err(|_| "the transcription engine is not available".to_string())?;
+                    }
+                    _ => {
+                        download::ensure_model(&cfg.model.name, true)?;
+                        engine_tx
+                            .send(EngineRequest::Transcribe {
+                                samples,
+                                reply: reply_tx,
+                            })
+                            .map_err(|_| "the transcription engine is not available".to_string())?;
+                    }
+                }
                 reply_rx
                     .recv()
                     .map_err(|_| "the transcription engine closed unexpectedly".to_string())?
